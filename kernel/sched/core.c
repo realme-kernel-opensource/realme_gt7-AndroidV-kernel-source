@@ -99,10 +99,6 @@
 #include "../../io_uring/io-wq.h"
 #include "../smpboot.h"
 
-#ifdef CONFIG_HMBIRD_SCHED
-#include "slim.h"
-#endif
-
 #include <trace/hooks/sched.h>
 #include <trace/hooks/dtask.h>
 #include <trace/hooks/cgroup.h>
@@ -184,6 +180,7 @@ EXPORT_SYMBOL_GPL(mtk_register_irq_log_store);
 
 DEFINE_STATIC_KEY_FALSE(__sched_core_enabled);
 
+
 /* kernel prio, less is more */
 static inline int __task_prio(struct task_struct *p)
 {
@@ -196,10 +193,11 @@ static inline int __task_prio(struct task_struct *p)
 	if (p->sched_class == &idle_sched_class)
 		return MAX_RT_PRIO + NICE_WIDTH; /* 140 */
 
-#ifdef CONFIG_HMBIRD_SCHED
+#ifdef CONFIG_SCHED_CLASS_EXT
 	if (p->sched_class == &ext_sched_class)
 		return MAX_RT_PRIO + MAX_NICE + 1; /* 120, squash ext */
 #endif
+
 	return MAX_RT_PRIO + MAX_NICE; /* 119, squash fair */
 }
 
@@ -228,7 +226,7 @@ static inline bool prio_less(struct task_struct *a, struct task_struct *b, bool 
 	if (pa == MAX_RT_PRIO + MAX_NICE)	/* fair */
 		return cfs_prio_less(a, b, in_fi);
 
-#ifdef CONFIG_HMBIRD_SCHED
+#ifdef CONFIG_SCHED_CLASS_EXT
 	if (pa == MAX_RT_PRIO + MAX_NICE + 1)	/* ext */
 		return scx_prio_less(a, b, in_fi);
 #endif
@@ -1259,26 +1257,16 @@ bool sched_can_stop_tick(struct rq *rq)
 	if (fifo_nr_running)
 		return true;
 
-#ifdef CONFIG_HMBIRD_SCHED
 	/*
 	 * If there are no DL,RR/FIFO tasks, there must only be CFS or SCX tasks
 	 * left. For CFS, if there's more than one we need the tick for
 	 * involuntary preemption. For SCX, ask.
 	 */
-	if (!scx_enabled() && rq->nr_running > 1)
+	if (!scx_switched_all() && rq->nr_running > 1)
 		return false;
 
 	if (scx_enabled() && !scx_can_stop_tick(rq))
 		return false;
-#else
-	/*
-	 * If there are no DL,RR/FIFO tasks, there must only be CFS tasks left;
-	 * if there's more than one we need the tick for involuntary
-	 * preemption.
-	 */
-	if (rq->nr_running > 1)
-		return false;
-#endif
 
 	return true;
 }
@@ -2200,7 +2188,6 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 }
 EXPORT_SYMBOL_GPL(deactivate_task);
 
-#ifdef CONFIG_HMBIRD_SCHED
 struct sched_change_guard
 sched_change_guard_init(struct rq *rq, struct task_struct *p, int flags)
 {
@@ -2234,7 +2221,6 @@ void sched_change_guard_fini(struct sched_change_guard *cg, int flags)
 		set_next_task(cg->rq, cg->p);
 	cg->done = true;
 }
-#endif
 
 static inline int __normal_prio(int policy, int rt_prio, int nice)
 {
@@ -2300,9 +2286,9 @@ inline int task_curr(const struct task_struct *p)
  * this means any call to check_class_changed() must be followed by a call to
  * balance_callback().
  */
-static inline void check_class_changed(struct rq *rq, struct task_struct *p,
-				       const struct sched_class *prev_class,
-				       int oldprio)
+void check_class_changed(struct rq *rq, struct task_struct *p,
+			 const struct sched_class *prev_class,
+			 int oldprio)
 {
 	if (prev_class != p->sched_class) {
 		if (prev_class->switched_from)
@@ -2848,7 +2834,6 @@ static void
 __do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask, u32 flags)
 {
 	struct rq *rq = task_rq(p);
-	bool queued, running;
 
 	/*
 	 * This here violates the locking rules for affinity, since we're only
@@ -2866,27 +2851,9 @@ __do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask, u32
 		SCHED_WARN_ON(!p->on_cpu);
 	else
 		lockdep_assert_held(&p->pi_lock);
-
-	queued = task_on_rq_queued(p);
-	running = task_current(rq, p);
-
-	if (queued) {
-		/*
-		 * Because __kthread_bind() calls this on blocked tasks without
-		 * holding rq->lock.
-		 */
-		lockdep_assert_rq_held(rq);
-		dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
+	SCHED_CHANGE_BLOCK(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK) {
+		p->sched_class->set_cpus_allowed(p, new_mask, flags);
 	}
-	if (running)
-		put_prev_task(rq, p);
-
-	p->sched_class->set_cpus_allowed(p, new_mask, flags);
-
-	if (queued)
-		enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
-	if (running)
-		set_next_task(rq, p);
 }
 
 void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
@@ -3755,11 +3722,7 @@ int select_task_rq(struct task_struct *p, int cpu, int wake_flags)
 	 * [ this allows ->select_task() to simply return task_cpu(p) and
 	 *   not worry about this generic constraint ]
 	 */
-#ifdef CONFIG_HMBIRD_SCHED
-	if (unlikely(!is_cpu_allowed(p, cpu)) && (p->sched_class != &ext_sched_class))
-#else
 	if (unlikely(!is_cpu_allowed(p, cpu)))
-#endif
 		cpu = select_fallback_rq(task_cpu(p), p);
 
 	return cpu;
@@ -4954,9 +4917,7 @@ late_initcall(sched_core_sysctl_init);
  */
 int sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
-#ifdef CONFIG_HMBIRD_SCHED
 	int ret;
-#endif
 
 	trace_android_rvh_sched_fork(p);
 
@@ -4996,29 +4957,21 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 		 */
 		p->sched_reset_on_fork = 0;
 	}
-#ifdef CONFIG_HMBIRD_SCHED
-	ret = scx_pre_fork(p);
-	if (ret)
-		goto out_cancel;
+
+	scx_pre_fork(p);
 
 	if (dl_prio(p->prio)) {
 		ret = -EAGAIN;
 		goto out_cancel;
+#ifdef CONFIG_SCHED_CLASS_EXT
 	} else if (task_on_scx(p)) {
-                p->sched_class = &ext_sched_class;
-        } else if (rt_prio(p->prio)) {
+		p->sched_class = &ext_sched_class;
+#endif
+	} else if (rt_prio(p->prio)) {
 		p->sched_class = &rt_sched_class;
 	} else {
 		p->sched_class = &fair_sched_class;
 	}
-#else
-	if (dl_prio(p->prio))
-		return -EAGAIN;
-	else if (rt_prio(p->prio))
-		p->sched_class = &rt_sched_class;
-	else
-		p->sched_class = &fair_sched_class;
-#endif
 
 	init_entity_runnable_average(&p->se);
 	trace_android_rvh_finish_prio_fork(p);
@@ -5038,14 +4991,12 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 #endif
 	return 0;
 
-#ifdef CONFIG_HMBIRD_SCHED
 out_cancel:
 	scx_cancel_fork(p);
 	return ret;
-#endif
 }
 
-void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
+int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 {
 	unsigned long flags;
 
@@ -5072,24 +5023,19 @@ void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 	if (p->sched_class->task_fork)
 		p->sched_class->task_fork(p);
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
-#ifdef CONFIG_HMBIRD_SCHED
-	scx_fork(p);
-#endif
+
+	return scx_fork(p);
 }
 
-#ifdef CONFIG_HMBIRD_SCHED
 void sched_cancel_fork(struct task_struct *p)
 {
 	scx_cancel_fork(p);
 }
-#endif
 
 void sched_post_fork(struct task_struct *p)
 {
 	uclamp_post_fork(p);
-#ifdef CONFIG_HMBIRD_SCHED
 	scx_post_fork(p);
-#endif
 }
 
 unsigned long to_ratio(u64 period, u64 runtime)
@@ -5985,32 +5931,27 @@ void scheduler_tick(void)
 
 	if (sched_feat(LATENCY_WARN) && resched_latency)
 		resched_latency_warn(cpu, resched_latency);
-#ifdef CONFIG_HMBIRD_SCHED
-	scx_notify_sched_tick();
-#endif
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 	if (mtk_irq_log_store)
 		mtk_irq_log_store(__func__, __LINE__);
 #endif
+
+	scx_notify_sched_tick();
 	perf_event_task_tick();
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 	if (mtk_irq_log_store)
 		mtk_irq_log_store(__func__, __LINE__);
 #endif
 #ifdef CONFIG_SMP
-#ifdef CONFIG_HMBIRD_SCHED
-	if (!scx_enabled()) {
-#endif
+	if (!scx_switched_all()) {
 		rq->idle_balance = idle_cpu(cpu);
 		trigger_load_balance(rq);
-#ifdef CONFIG_HMBIRD_SCHED
 	}
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 	if (mtk_irq_log_store)
 		mtk_irq_log_store(__func__, __LINE__);
-#endif
 #endif
 
 	trace_android_vh_scheduler_tick(rq);
@@ -6332,11 +6273,7 @@ static void put_prev_task_balance(struct rq *rq, struct task_struct *prev,
 	 * We can terminate the balance pass as soon as we know there is
 	 * a runnable task of @class priority or higher.
 	 */
-#ifdef CONFIG_HMBIRD_SCHED
 	for_balance_class_range(class, prev->sched_class, &idle_sched_class) {
-#else
-	for_class_range(class, prev->sched_class, &idle_sched_class) {
-#endif
 		if (class->balance(rq, prev, rf))
 			break;
 	}
@@ -6354,10 +6291,9 @@ __pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	const struct sched_class *class;
 	struct task_struct *p;
 
-#ifdef CONFIG_HMBIRD_SCHED
 	if (scx_enabled())
 		goto restart;
-#endif
+
 	/*
 	 * Optimization: we know that if all tasks are in the fair class we can
 	 * call that function directly, but only if the @prev task wasn't of a
@@ -6383,7 +6319,6 @@ __pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 restart:
 	put_prev_task_balance(rq, prev, rf);
 
-#ifdef CONFIG_HMBIRD_SCHED
 	for_each_active_class(class) {
 		p = class->pick_next_task(rq);
 		if (p) {
@@ -6391,13 +6326,6 @@ restart:
 			return p;
 		}
 	}
-#else
-	for_each_class(class) {
-		p = class->pick_next_task(rq);
-		if (p)
-			return p;
-	}
-#endif
 
 	BUG(); /* The idle class should always have a runnable task. */
 }
@@ -6425,11 +6353,8 @@ static inline struct task_struct *pick_task(struct rq *rq)
 {
 	const struct sched_class *class;
 	struct task_struct *p;
-#ifdef CONFIG_HMBIRD_SCHED
+
 	for_each_active_class(class) {
-#else
-	for_each_class(class) {
-#endif
 		p = class->pick_task(rq);
 		if (p)
 			return p;
@@ -7401,31 +7326,24 @@ int default_wake_function(wait_queue_entry_t *curr, unsigned mode, int wake_flag
 }
 EXPORT_SYMBOL(default_wake_function);
 
-static void __setscheduler_prio(struct task_struct *p, int prio)
+void __setscheduler_prio(struct task_struct *p, int prio)
 {
-#ifdef CONFIG_HMBIRD_SCHED
-	bool on_scx = task_on_scx(p);
-
+	/*
+	 * After switching all rt and fair class to ext,
+	 * stop class is switched to ext class too. Just
+	 * skip it. */
 	if (p->sched_class == &stop_sched_class)
-		;
+		;/* do nothing */
 	else if (dl_prio(prio))
 		p->sched_class = &dl_sched_class;
-	else if (rt_prio(prio) && on_scx)
+#ifdef CONFIG_SCHED_CLASS_EXT
+	else if (task_on_scx(p))
 		p->sched_class = &ext_sched_class;
-	else if (rt_prio(prio))
-		p->sched_class = &rt_sched_class;
-	else if (on_scx)
-		p->sched_class = &ext_sched_class;
-	else
-		p->sched_class = &fair_sched_class;
-#else
-	if (dl_prio(prio))
-		p->sched_class = &dl_sched_class;
-	else if (rt_prio(prio))
-		p->sched_class = &rt_sched_class;
-	else
-		p->sched_class = &fair_sched_class;
 #endif
+	else if (rt_prio(prio))
+		p->sched_class = &rt_sched_class;
+	else
+		p->sched_class = &fair_sched_class;
 
 	p->prio = prio;
 }
@@ -7460,7 +7378,7 @@ static inline int rt_effective_prio(struct task_struct *p, int prio)
  */
 void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 {
-	int prio, oldprio, queued, running, queue_flag =
+	int prio, oldprio, queue_flag =
 		DEQUEUE_SAVE | DEQUEUE_MOVE | DEQUEUE_NOCLOCK;
 	const struct sched_class *prev_class;
 	struct rq_flags rf;
@@ -7523,51 +7441,38 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 		queue_flag &= ~DEQUEUE_MOVE;
 
 	prev_class = p->sched_class;
-	queued = task_on_rq_queued(p);
-	running = task_current(rq, p);
-	if (queued)
-		dequeue_task(rq, p, queue_flag);
-	if (running)
-		put_prev_task(rq, p);
-
-	/*
-	 * Boosting condition are:
-	 * 1. -rt task is running and holds mutex A
-	 *      --> -dl task blocks on mutex A
-	 *
-	 * 2. -dl task is running and holds mutex A
-	 *      --> -dl task blocks on mutex A and could preempt the
-	 *          running task
-	 */
-	if (dl_prio(prio)) {
-		if (!dl_prio(p->normal_prio) ||
-		    (pi_task && dl_prio(pi_task->prio) &&
-		     dl_entity_preempt(&pi_task->dl, &p->dl))) {
-			p->dl.pi_se = pi_task->dl.pi_se;
-			queue_flag |= ENQUEUE_REPLENISH;
+	SCHED_CHANGE_BLOCK(rq, p, queue_flag) {
+		/*
+		 * Boosting condition are:
+		 * 1. -rt task is running and holds mutex A
+		 *      --> -dl task blocks on mutex A
+		 *
+		 * 2. -dl task is running and holds mutex A
+		 *      --> -dl task blocks on mutex A and could preempt the
+		 *          running task
+		 */
+		if (dl_prio(prio)) {
+			if (!dl_prio(p->normal_prio) ||
+			    (pi_task && dl_prio(pi_task->prio) &&
+			     dl_entity_preempt(&pi_task->dl, &p->dl))) {
+				p->dl.pi_se = pi_task->dl.pi_se;
+				queue_flag |= ENQUEUE_REPLENISH;
+			} else {
+				p->dl.pi_se = &p->dl;
+			}
+		} else if (rt_prio(prio)) {
+			if (dl_prio(oldprio))
+				p->dl.pi_se = &p->dl;
+			if (oldprio < prio)
+				queue_flag |= ENQUEUE_HEAD;
 		} else {
-			p->dl.pi_se = &p->dl;
+			if (dl_prio(oldprio))
+				p->dl.pi_se = &p->dl;
+			if (rt_prio(oldprio))
+				p->rt.timeout = 0;
 		}
-	} else if (rt_prio(prio)) {
-		if (dl_prio(oldprio))
-			p->dl.pi_se = &p->dl;
-		if (oldprio < prio)
-			queue_flag |= ENQUEUE_HEAD;
-	} else {
-		if (dl_prio(oldprio))
-			p->dl.pi_se = &p->dl;
-		else if (rt_prio(oldprio))
-			p->rt.timeout = 0;
-		else if (!task_has_idle_policy(p))
-			reweight_task(p, prio - MAX_RT_PRIO);
+		__setscheduler_prio(p, prio);
 	}
-
-	__setscheduler_prio(p, prio);
-
-	if (queued)
-		enqueue_task(rq, p, queue_flag);
-	if (running)
-		set_next_task(rq, p);
 
 	check_class_changed(rq, p, prev_class, oldprio);
 out_unlock:
@@ -7589,7 +7494,7 @@ static inline int rt_effective_prio(struct task_struct *p, int prio)
 
 void set_user_nice(struct task_struct *p, long nice)
 {
-	bool queued, running, allowed = false;
+	bool allowed = false;
 	int old_prio;
 	struct rq_flags rf;
 	struct rq *rq;
@@ -7618,22 +7523,13 @@ void set_user_nice(struct task_struct *p, long nice)
 		p->static_prio = NICE_TO_PRIO(nice);
 		goto out_unlock;
 	}
-	queued = task_on_rq_queued(p);
-	running = task_current(rq, p);
-	if (queued)
-		dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
-	if (running)
-		put_prev_task(rq, p);
 
-	p->static_prio = NICE_TO_PRIO(nice);
-	set_load_weight(p, true);
-	old_prio = p->prio;
-	p->prio = effective_prio(p);
-
-	if (queued)
-		enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
-	if (running)
-		set_next_task(rq, p);
+	SCHED_CHANGE_BLOCK(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK) {
+		p->static_prio = NICE_TO_PRIO(nice);
+		set_load_weight(p, true);
+		old_prio = p->prio;
+		p->prio = effective_prio(p);
+	}
 
 	/*
 	 * If the task increased its priority or is running and
@@ -8029,7 +7925,7 @@ static int __sched_setscheduler(struct task_struct *p,
 				bool user, bool pi)
 {
 	int oldpolicy = -1, policy = attr->sched_policy;
-	int retval, oldprio, newprio, queued, running;
+	int retval, oldprio, newprio;
 	const struct sched_class *prev_class;
 	struct balance_callback *head;
 	struct rq_flags rf;
@@ -8037,9 +7933,6 @@ static int __sched_setscheduler(struct task_struct *p,
 	int queue_flags = DEQUEUE_SAVE | DEQUEUE_MOVE | DEQUEUE_NOCLOCK;
 	struct rq *rq;
 	bool cpuset_locked = false;
-#ifdef CONFIG_HMBIRD_SCHED
-	unsigned long flags;
-#endif
 
 	/* The pi code expects interrupts enabled */
 	BUG_ON(pi && in_interrupt());
@@ -8105,9 +7998,6 @@ recheck:
 	 * To be able to change p->policy safely, the appropriate
 	 * runqueue lock must be held.
 	 */
-#ifdef CONFIG_HMBIRD_SCHED
-	spin_lock_irqsave(&scx_tasks_lock, flags);
-#endif
 	rq = task_rq_lock(p, &rf);
 	update_rq_clock(rq);
 
@@ -8119,11 +8009,10 @@ recheck:
 		goto unlock;
 	}
 
-#ifdef CONFIG_HMBIRD_SCHED
 	retval = scx_check_setscheduler(p, policy);
 	if (retval)
 		goto unlock;
-#endif
+
 	/*
 	 * If not changing anything there's no need to proceed further,
 	 * but store a possible modification of reset_on_fork.
@@ -8180,9 +8069,6 @@ change:
 	if (unlikely(oldpolicy != -1 && oldpolicy != p->policy)) {
 		policy = oldpolicy = -1;
 		task_rq_unlock(rq, p, &rf);
-#ifdef CONFIG_HMBIRD_SCHED
-		spin_unlock_irqrestore(&scx_tasks_lock, flags);
-#endif
 		if (cpuset_locked)
 			cpuset_unlock();
 		goto recheck;
@@ -8215,23 +8101,16 @@ change:
 			queue_flags &= ~DEQUEUE_MOVE;
 	}
 
-	queued = task_on_rq_queued(p);
-	running = task_current(rq, p);
-	if (queued)
-		dequeue_task(rq, p, queue_flags);
-	if (running)
-		put_prev_task(rq, p);
+	SCHED_CHANGE_BLOCK(rq, p, queue_flags) {
+		prev_class = p->sched_class;
 
-	prev_class = p->sched_class;
+		if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)) {
+			__setscheduler_params(p, attr);
+			__setscheduler_prio(p, newprio);
+			trace_android_rvh_setscheduler(p);
+		}
+		__setscheduler_uclamp(p, attr);
 
-	if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)) {
-		__setscheduler_params(p, attr);
-		__setscheduler_prio(p, newprio);
-		trace_android_rvh_setscheduler(p);
-	}
-	__setscheduler_uclamp(p, attr);
-
-	if (queued) {
 		/*
 		 * We enqueue to tail when the priority of a task is
 		 * increased (user space view).
@@ -8239,10 +8118,7 @@ change:
 		if (oldprio < p->prio)
 			queue_flags |= ENQUEUE_HEAD;
 
-		enqueue_task(rq, p, queue_flags);
 	}
-	if (running)
-		set_next_task(rq, p);
 
 	check_class_changed(rq, p, prev_class, oldprio);
 
@@ -8250,9 +8126,7 @@ change:
 	preempt_disable();
 	head = splice_balance_callbacks(rq);
 	task_rq_unlock(rq, p, &rf);
-#ifdef CONFIG_HMBIRD_SCHED
-	spin_unlock_irqrestore(&scx_tasks_lock, flags);
-#endif
+
 	if (pi) {
 		if (cpuset_locked)
 			cpuset_unlock();
@@ -8267,9 +8141,6 @@ change:
 
 unlock:
 	task_rq_unlock(rq, p, &rf);
-#ifdef CONFIG_HMBIRD_SCHED
-	spin_unlock_irqrestore(&scx_tasks_lock, flags);
-#endif
 	if (cpuset_locked)
 		cpuset_unlock();
 	return retval;
@@ -9398,9 +9269,7 @@ SYSCALL_DEFINE1(sched_get_priority_max, int, policy)
 	case SCHED_NORMAL:
 	case SCHED_BATCH:
 	case SCHED_IDLE:
-#ifdef CONFIG_HMBIRD_SCHED
 	case SCHED_EXT:
-#endif
 		ret = 0;
 		break;
 	}
@@ -9428,9 +9297,7 @@ SYSCALL_DEFINE1(sched_get_priority_min, int, policy)
 	case SCHED_NORMAL:
 	case SCHED_BATCH:
 	case SCHED_IDLE:
-#ifdef CONFIG_HMBIRD_SCHED
 	case SCHED_EXT:
-#endif
 		ret = 0;
 	}
 	return ret;
@@ -9729,25 +9596,15 @@ int migrate_task_to(struct task_struct *p, int target_cpu)
  */
 void sched_setnuma(struct task_struct *p, int nid)
 {
-	bool queued, running;
 	struct rq_flags rf;
 	struct rq *rq;
 
 	rq = task_rq_lock(p, &rf);
-	queued = task_on_rq_queued(p);
-	running = task_current(rq, p);
 
-	if (queued)
-		dequeue_task(rq, p, DEQUEUE_SAVE);
-	if (running)
-		put_prev_task(rq, p);
+	SCHED_CHANGE_BLOCK(rq, p, DEQUEUE_SAVE) {
+		p->numa_preferred_nid = nid;
+	}
 
-	p->numa_preferred_nid = nid;
-
-	if (queued)
-		enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
-	if (running)
-		set_next_task(rq, p);
 	task_rq_unlock(rq, p, &rf);
 }
 #endif /* CONFIG_NUMA_BALANCING */
@@ -10300,24 +10157,17 @@ void __init sched_init(void)
 	int i;
 
 	/* Make sure the linker didn't screw up */
-#ifdef CONFIG_HMBIRD_SCHED
 #ifdef CONFIG_SMP
-	WARN_ON_ONCE(!sched_class_above(&stop_sched_class, &dl_sched_class));
+	BUG_ON(!sched_class_above(&stop_sched_class, &dl_sched_class));
 #endif
-	WARN_ON_ONCE(!sched_class_above(&dl_sched_class, &rt_sched_class));
-	WARN_ON_ONCE(!sched_class_above(&rt_sched_class, &fair_sched_class));
-	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &idle_sched_class));
-	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &ext_sched_class));
-	WARN_ON_ONCE(!sched_class_above(&ext_sched_class, &idle_sched_class));
-#else
-	BUG_ON(&idle_sched_class != &fair_sched_class + 1 ||
-	       &fair_sched_class != &rt_sched_class + 1 ||
-	       &rt_sched_class   != &dl_sched_class + 1);
-#ifdef CONFIG_SMP
-	BUG_ON(&dl_sched_class != &stop_sched_class + 1);
+	BUG_ON(!sched_class_above(&dl_sched_class, &rt_sched_class));
+	BUG_ON(!sched_class_above(&rt_sched_class, &fair_sched_class));
+	BUG_ON(!sched_class_above(&fair_sched_class, &idle_sched_class));
+#ifdef CONFIG_SCHED_CLASS_EXT
+	BUG_ON(!sched_class_above(&fair_sched_class, &ext_sched_class));
+	BUG_ON(!sched_class_above(&ext_sched_class, &idle_sched_class));
 #endif
 
-#endif
 	wait_bit_init();
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -10485,9 +10335,8 @@ void __init sched_init(void)
 	balance_push_set(smp_processor_id(), false);
 #endif
 	init_sched_fair_class();
-#ifdef CONFIG_HMBIRD_SCHED
 	init_sched_ext_class();
-#endif
+
 	psi_init();
 
 	init_uclamp();
@@ -10900,8 +10749,6 @@ static void sched_change_group(struct task_struct *tsk)
  */
 void sched_move_task(struct task_struct *tsk)
 {
-	int queued, running, queue_flags =
-		DEQUEUE_SAVE | DEQUEUE_MOVE | DEQUEUE_NOCLOCK;
 	struct rq_flags rf;
 	struct rq *rq;
 
@@ -10911,27 +10758,18 @@ void sched_move_task(struct task_struct *tsk)
 	rq = task_rq_lock(tsk, &rf);
 	update_rq_clock(rq);
 
-	running = task_current(rq, tsk);
-	queued = task_on_rq_queued(tsk);
-
-	if (queued)
-		dequeue_task(rq, tsk, queue_flags);
-	if (running)
-		put_prev_task(rq, tsk);
-
-	sched_change_group(tsk);
-
-	if (queued)
-		enqueue_task(rq, tsk, queue_flags);
-	if (running) {
-		set_next_task(rq, tsk);
-		/*
-		 * After changing group, the running task may have joined a
-		 * throttled one but it's still the running task. Trigger a
-		 * resched to make sure that task can still run.
-		 */
-		resched_curr(rq);
+	SCHED_CHANGE_BLOCK(rq, tsk,
+			   DEQUEUE_SAVE | DEQUEUE_MOVE | DEQUEUE_NOCLOCK) {
+		sched_change_group(tsk);
 	}
+
+	/*
+	 * After changing group, the running task may have joined a throttled
+	 * one but it's still the running task. Trigger a resched to make sure
+	 * that task can still run.
+	 */
+	if (task_current(rq, tsk))
+		resched_curr(rq);
 
 	task_rq_unlock(rq, tsk, &rf);
 }
@@ -10969,13 +10807,6 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 	struct task_group *parent = css_tg(css->parent);
-#ifdef CONFIG_HMBIRD_SCHED
-	int ret;
-
-	ret = scx_tg_online(tg);
-	if (ret)
-		return ret;
-#endif
 
 	if (parent)
 		sched_online_group(tg, parent);
@@ -11027,69 +10858,13 @@ static int cpu_cgroup_can_attach(struct cgroup_taskset *tset)
 }
 #endif
 
-#ifdef CONFIG_HMBIRD_SCHED
-static int cgroup_write_scx_deadline(struct cgroup_subsys_state *css,
-					  struct cftype *cftype, u64 dl)
-{
-	struct task_group *tg;
-	int i;
-
-	for (i = MIN_CGROUP_DL_IDX; i < MAX_GLOBAL_DSQS; ++i) {
-		if (dl < SCX_BPF_DSQS_DEADLINE[i])
-			break;
-	}
-
-	i = max_t(int, i-1, MIN_CGROUP_DL_IDX);
-
-	tg = css_tg(css);
-	tg->scx_deadline_idx = i;
-
-	return 0;
-}
-
-static u64 cgroup_read_scx_deadline(struct cgroup_subsys_state *css,
-					  struct cftype *cft)
-{
-	struct task_group *tg = css_tg(css);
-	int i;
-
-	i = min_t(int, tg->scx_deadline_idx, MAX_GLOBAL_DSQS-1);
-	if (i < 0) {
-		pr_err("<sched_ext> <cgroup_read_scx_deadline> i is %d, less than 0, name is %s\n",
-			i, css->cgroup->kn->name);
-		i = DEFAULT_CGROUP_DL_IDX;
-	}
-
-	return (u64) SCX_BPF_DSQS_DEADLINE[i];
-}
-
-static void scx_change_rt_sched_prop(struct cgroup_subsys_state *css, struct task_struct *p, int prio)
-{
-	if (!css || !rt_prio(prio))
-		return;
-
-	if (!(sched_get_sched_prop(p) & SCHED_PROP_DEADLINE_MASK)) {
-		if (!strcmp(css->cgroup->kn->name, "display"))
-			sched_set_sched_prop(p, SCHED_PROP_DEADLINE_LEVEL3);
-		else if (!strcmp(css->cgroup->kn->name, "touch"))
-			sched_set_sched_prop(p, SCHED_PROP_DEADLINE_LEVEL2);
-		else if (!strcmp(css->cgroup->kn->name, "multimedia"))
-			sched_set_sched_prop(p, SCHED_PROP_DEADLINE_LEVEL1);
-	}
-}
-#endif
-
 static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 {
 	struct task_struct *task;
 	struct cgroup_subsys_state *css;
 
-	cgroup_taskset_for_each(task, css, tset) {
-#ifdef CONFIG_HMBIRD_SCHED
-		scx_change_rt_sched_prop(css, task, task->prio);
-#endif
+	cgroup_taskset_for_each(task, css, tset)
 		sched_move_task(task);
-	}
 
 	trace_android_rvh_cpu_cgroup_attach(tset);
 }
@@ -11746,13 +11521,6 @@ static struct cftype cpu_legacy_files[] = {
 	},
 #endif
 #endif
-#ifdef CONFIG_HMBIRD_SCHED
-	{
-		.name = "scx.deadline",
-		.read_u64 = cgroup_read_scx_deadline,
-		.write_u64 = cgroup_write_scx_deadline,
-	},
-#endif
 	{ }	/* Terminate */
 };
 
@@ -11783,6 +11551,7 @@ static int cpu_extra_stat_show(struct seq_file *sf,
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
+
 static u64 cpu_weight_read_u64(struct cgroup_subsys_state *css,
 			       struct cftype *cft)
 {

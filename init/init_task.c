@@ -6,9 +6,7 @@
 #include <linux/sched/sysctl.h>
 #include <linux/sched/rt.h>
 #include <linux/sched/task.h>
-#ifdef CONFIG_HMBIRD_SCHED
 #include <linux/sched/ext.h>
-#endif
 #include <linux/init.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
@@ -105,7 +103,7 @@ struct task_struct init_task
 #ifdef CONFIG_CGROUP_SCHED
 	.sched_task_group = &root_task_group,
 #endif
-#ifdef CONFIG_HMBIRD_SCHED
+#ifdef CONFIG_SLIM_SCHED
 	.scx		= NULL,
 #endif
 	.ptraced	= LIST_HEAD_INIT(init_task.ptraced),

@@ -6,24 +6,12 @@
  * Copyright (c) 2022 Tejun Heo <tj@kernel.org>
  * Copyright (c) 2022 David Vernet <dvernet@meta.com>
  */
-
-#include "slim.h"
-#define CREATE_TRACE_POINTS
-#include <trace/events/hmbird.h>
-#undef CREATE_TRACE_POINTS
-
-#define CLUSTER_SEPARATE
-
-enum task_event {
-	PUT_PREV_TASK   = 0,
-	PICK_NEXT_TASK  = 1,
-	TASK_WAKE       = 2,
-	TASK_MIGRATE    = 3,
-	TASK_UPDATE     = 4,
-	IRQ_UPDATE      = 5,
-};
+#define SCX_OP_IDX(op)		(offsetof(struct sched_ext_ops, op) / sizeof(void (*)(void)))
 
 enum scx_internal_consts {
+	SCX_NR_ONLINE_OPS	= SCX_OP_IDX(init),
+	SCX_DSP_DFL_MAX_BATCH	= 32,
+	SCX_DSP_MAX_LOOPS	= 32,
 	SCX_WATCHDOG_MAX_TIMEOUT = 30 * HZ,
 };
 
@@ -38,19 +26,6 @@ enum scx_ops_enable_state {
 static inline struct task_group *css_tg(struct cgroup_subsys_state *css)
 {
 	return css ? container_of(css, struct task_group, css) : NULL;
-}
-
-static inline void check_class_changed(struct rq *rq, struct task_struct *p,
-                         const struct sched_class *prev_class,
-                         int oldprio)
-{
-	if (prev_class != p->sched_class) {
-		if (prev_class->switched_from)
-			prev_class->switched_from(rq, p);
-
-		p->sched_class->switched_to(rq, p);
-	} else if (oldprio != p->prio || dl_task(p))
-		p->sched_class->prio_changed(rq, p, oldprio);
 }
 
 /*
@@ -91,35 +66,38 @@ enum scx_ops_state {
 	SCX_OPSS_QSEQ_MASK	= ~SCX_OPSS_STATE_MASK,
 };
 
-enum switch_stat {
-	SCX_DISABLED,
-	SCX_SWITCH_PREP,
-	SCX_RQ_SWITCH_BEGIN,
-	SCX_RQ_SWITCH_DONE,
-	SCX_ENABLED,
-};
-enum switch_stat curr_ss;
-
 /*
  * During exit, a task may schedule after losing its PIDs. When disabling the
  * BPF scheduler, we need to be able to iterate tasks in every state to
  * guarantee system safety. Maintain a dedicated task list which contains every
  * task between its fork and eventual free.
  */
-DEFINE_SPINLOCK(scx_tasks_lock);
+static DEFINE_SPINLOCK(scx_tasks_lock);
 static LIST_HEAD(scx_tasks);
 
 /* ops enable/disable */
 static struct kthread_worker *scx_ops_helper;
 static DEFINE_MUTEX(scx_ops_enable_mutex);
+DEFINE_STATIC_KEY_FALSE(__scx_ops_enabled);
 DEFINE_STATIC_PERCPU_RWSEM(scx_fork_rwsem);
 static atomic_t scx_ops_enable_state_var = ATOMIC_INIT(SCX_OPS_DISABLED);
-static atomic_t set_sched_clock_prepare;
+static bool scx_switch_all_req;
+static bool scx_switching_all;
+DEFINE_STATIC_KEY_FALSE(__scx_switched_all);
 
+static struct sched_ext_ops scx_ops;
 static bool scx_warned_zero_slice;
-enum scx_switch_type sw_type;
 
+static DEFINE_STATIC_KEY_FALSE(scx_ops_enq_last);
+static DEFINE_STATIC_KEY_FALSE(scx_ops_enq_exiting);
 DEFINE_STATIC_KEY_FALSE(scx_ops_cpu_preempt);
+static DEFINE_STATIC_KEY_FALSE(scx_builtin_idle_enabled);
+
+struct static_key_false scx_has_op[SCX_NR_ONLINE_OPS] =
+	{ [0 ... SCX_NR_ONLINE_OPS-1] = STATIC_KEY_FALSE_INIT };
+
+static atomic_t scx_exit_type = ATOMIC_INIT(SCX_EXIT_DONE);
+static struct scx_exit_info scx_exit_info;
 
 static atomic64_t scx_nr_rejected = ATOMIC64_INIT(0);
 
@@ -139,7 +117,6 @@ unsigned long scx_watchdog_timeout;
 unsigned long scx_watchdog_timestamp = INITIAL_JIFFIES;
 
 static struct delayed_work scx_watchdog_work;
-static struct work_struct scx_err_exit_work;
 
 /* idle tracking */
 #ifdef CONFIG_SMP
@@ -157,1415 +134,46 @@ static struct {
 static bool __cacheline_aligned_in_smp scx_has_idle_cpus;
 #endif	/* CONFIG_SMP */
 
+/* for %SCX_KICK_WAIT */
+static u64 __percpu *scx_kick_cpus_pnt_seqs;
+
+/*
+ * Direct dispatch marker.
+ *
+ * Non-NULL values are used for direct dispatch from enqueue path. A valid
+ * pointer points to the task currently being enqueued. An ERR_PTR value is used
+ * to indicate that direct dispatch has already happened.
+ */
+static DEFINE_PER_CPU(struct task_struct *, direct_dispatch_task);
+
 /* dispatch queues */
 static struct scx_dispatch_q __cacheline_aligned_in_smp scx_dsq_global;
 
-u32 SCX_BPF_DSQS_DEADLINE[MAX_GLOBAL_DSQS] = {0, 1, 2, 4, 6, 8, 16, 32, 64, 128};
-u32 pcp_dsq_deadline = 20;
-static struct scx_dispatch_q __cacheline_aligned_in_smp gdsqs[MAX_GLOBAL_DSQS];
-static DEFINE_PER_CPU(struct scx_dispatch_q, pcp_ldsq);
+static LLIST_HEAD(dsqs_to_free);
 
-static u64 max_ext_dsq_internal_id;
-
-/* a dsq idx, whether task push to little domain cpu or bit domain cpu*/
-#define CLUSTER_SEPARATE_IDX	(8)
-#define GDSQS_ID_BASE		(3)
-#define NON_PERIOD_START	(5)
-#define NON_PERIOD_END		(MAX_GLOBAL_DSQS)
-#define CREATE_DSQ_LEVEL_WITHIN	(1)
-
-struct hmbird_sched_info {
-	spinlock_t lock;
-	int curr_idx[2];
-	int rtime[MAX_GLOBAL_DSQS];
+/* dispatch buf */
+struct scx_dsp_buf_ent {
+	struct task_struct	*task;
+	u64			qseq;
+	u64			dsq_id;
+	u64			enq_flags;
 };
 
-struct pcp_sched_info {
-	s64 pcp_seq;
-	int rtime;
-	bool pcp_round;
+static u32 scx_dsp_max_batch;
+static struct scx_dsp_buf_ent __percpu *scx_dsp_buf;
+
+struct scx_dsp_ctx {
+	struct rq		*rq;
+	struct rq_flags		*rf;
+	u32			buf_cursor;
+	u32			nr_tasks;
 };
 
-/*
- * pcp_info may rw by another cpu.
- * protected by rq->lock.
- */
-atomic64_t pcp_dsq_round;
-static DEFINE_PER_CPU(struct pcp_sched_info, pcp_info);
-
-struct md_info_t *md_info;
-
-static struct hmbird_sched_info sinfo;
-
-static unsigned long pcp_dsq_quota __read_mostly = 3 * NSEC_PER_MSEC;
-static unsigned long dsq_quota[MAX_GLOBAL_DSQS] = {
-					0, 0, 0, 0, 0,
-					32 * NSEC_PER_MSEC,
-					20 * NSEC_PER_MSEC,
-					14 * NSEC_PER_MSEC,
-					8 * NSEC_PER_MSEC,
-					6 * NSEC_PER_MSEC
-};
-
-struct cluster_ctx {
-        /* cpu-dsq map must within [lower, upper) */
-	int upper;
-	int lower;
-	int tidx;
-};
-
-enum stat_items {
-	GLOBAL_STAT,
-	CPU_ALLOW_FAIL,
-	RT_CNT,
-	KEY_TASK_CNT,
-	SWITCH_IDX,
-	TIMEOUT_CNT,
-
-	TOTAL_DSP_CNT,
-	MOVE_RQ_CNT,
-	SELECT_CPU,
-
-	DWORD_STAT_END = SELECT_CPU,
-
-	GDSQ_CNT,
-	ERR_IDX,
-	PCP_TIMEOUT_CNT,
-	PCP_LDSQ_CNT,
-	PCP_ENQL_CNT,
-
-	MAX_ITEMS,
-};
-static DEFINE_SPINLOCK(stats_lock);
-static char *stats_str[MAX_ITEMS] = {
-	"global stat", "cpu_allow_fail", "rt_cnt", "key_task_cnt",
-	"switch_idx", "timeout_cnt", "total_dsp_cnt", "move_rq_cnt",
-	"select_cpu",
-	"gdsq_cnt", "err_idx", "pcp_timeout_cnt", "pcp_ldsq_cnt",
-	"pcp_enql_cnt"
-};
-
-
-struct stats_struct {
-	u64 global_stat[2];
-	u64 cpu_allow_fail[2];
-	u64 rt_cnt[2];
-	u64 key_task_cnt[2];
-	u64 switch_idx[2];
-	u64 timeout_cnt[2];
-	u64 total_dsp_cnt[2];
-	u64 move_rq_cnt[2];
-	u64 select_cpu[2];
-
-	u64 gdsq_count[MAX_GLOBAL_DSQS][2];
-	u64 err_idx[5];
-	u64 pcp_timeout_cnt[NR_CPUS];
-	u64 pcp_ldsq_count[NR_CPUS][2];
-	u64 pcp_enql_cnt[NR_CPUS];
-} stats_data;
-
-
-static struct {
-	cpumask_var_t ex_free;
-	cpumask_var_t exclusive;
-	cpumask_var_t partial;
-	cpumask_var_t big;
-	cpumask_var_t little;
-} iso_masks __read_mostly;
-
-/*
- * Need more synchronization for these two variables?
- * I choose not to.
- */
-static int l_need_rescue, b_need_rescue;
-
-#define SCX_FATAL_INFO_FN(type, fmt, args...)					\
-{										\
-	char buf[MAX_FATAL_INFO];						\
-										\
-	scnprintf(buf, MAX_FATAL_INFO, fmt, ##args);				\
-	scx_err(type, "%s\n", buf);						\
-	trace_scx_fatal_info((unsigned int)type, READ_ONCE(partial_enable),	\
-		READ_ONCE(l_need_rescue), READ_ONCE(b_need_rescue), buf);	\
-	queue_work(system_unbound_wq, &scx_err_exit_work);			\
-}										\
-
-static bool cpu_same_cluster_stat(struct task_struct *p, struct rq *rq1, struct rq *rq2)
-{
-	int c1, c2;
-	struct cpumask mask = {.bits = {0}};
-	struct cpumask tmp = {.bits = {0}};
-
-	if (!slim_stats)
-		return false;
-
-	if (!rq1 || !rq2)
-		return false;
-
-	c1 = cpu_of(rq1);
-	c2 = cpu_of(rq2);
-	cpumask_set_cpu(c1, &mask);
-	cpumask_set_cpu(c2, &mask);
-
-	if (cpumask_and(&tmp, iso_masks.little, &mask))
-		if (cpumask_equal(&tmp, &mask))
-			return true;
-
-	if (cpumask_and(&tmp, iso_masks.big, &mask))
-		if (cpumask_equal(&tmp, &mask))
-			return true;
-
-	if (cpumask_and(&tmp, iso_masks.partial, &mask))
-		if (cpumask_equal(&tmp, &mask))
-			return true;
-
-	scx_info_trace("<move>:task-%s, gdsq idx = %d, move from cpu%d to cpu%d\n",
-						p->comm, p->scx->gdsq_idx, c1, c2);
-	return false;
-}
-
-static void slim_stats_record(enum stat_items item, int idx, int dsq_id, int cpu)
-{
-	unsigned long flags;
-	u64 *pval;
-	u64 *pbase = (u64*)&stats_data;
-
-	if (!slim_stats)
-		return;
-
-	switch (item) {
-	case GLOBAL_STAT:
-		fallthrough;
-	case CPU_ALLOW_FAIL:
-		fallthrough;
-	case RT_CNT:
-		fallthrough;
-	case KEY_TASK_CNT:
-		fallthrough;
-	case SWITCH_IDX:
-		fallthrough;
-	case TIMEOUT_CNT:
-		fallthrough;
-	case TOTAL_DSP_CNT:
-		fallthrough;
-	case MOVE_RQ_CNT:
-		fallthrough;
-	case SELECT_CPU:
-		pval = pbase + item * 2 + idx;
-		break;
-	case GDSQ_CNT:
-		pval = &stats_data.gdsq_count[dsq_id][idx];
-		break;
-	case ERR_IDX:
-		pval = &stats_data.err_idx[idx];
-		break;
-	case PCP_TIMEOUT_CNT:
-		pval = &stats_data.pcp_timeout_cnt[cpu];
-		break;
-	case PCP_LDSQ_CNT:
-		pval = &stats_data.pcp_ldsq_count[cpu][idx];
-		break;
-	case PCP_ENQL_CNT:
-		pval = &stats_data.pcp_enql_cnt[cpu];
-		break;
-	default:
-		return;
-	}
-
-	spin_lock_irqsave(&stats_lock, flags);
-	*pval += 1;
-	spin_unlock_irqrestore(&stats_lock, flags);
-}
-
-#define HANDLE_RET(ret, idx)			\
-	if (ret < 0 || ret >= len - idx)	\
-		return;				\
-	idx += ret;
-
-#define PRINT_INTV	(5 * HZ)
-void stats_print(char *buf, int len)
-{
-	int idx = 0, i, j, ret;
-	int item = 0;
-	u64 *pval;
-	u64 *pbase = (u64*)&stats_data;
-
-	ret = snprintf(&buf[idx], len - idx, "-------------schedinfo stats :---------------\n");
-	HANDLE_RET(ret, idx);
-	for (item = 0; item < MAX_ITEMS; item++) {
-		if (item <= DWORD_STAT_END) {
-			pval = pbase + item * 2;
-			ret = snprintf(&buf[idx], len - idx, "%s:%llu, %llu\n",
-					stats_str[item], pval[0],  pval[1]);
-			HANDLE_RET(ret, idx);
-		} else if (GDSQ_CNT == item) {
-			for (j = 0; j < MAX_GLOBAL_DSQS; j++) {
-				pval = (u64*)&stats_data.gdsq_count[j];
-				ret = snprintf(&buf[idx], len - idx, "%s[%d]:%llu, %llu\n",
-						stats_str[item], j, pval[0], pval[1]);
-				HANDLE_RET(ret, idx);
-			}
-		} else if (ERR_IDX == item) {
-			pval = (u64*)&stats_data.err_idx;
-			ret = snprintf(&buf[idx], len - idx, "%s:%llu, %llu, %llu, %llu,"
-						"%llu\n", stats_str[item], pval[0],
-						pval[1], pval[2], pval[3], pval[4]);
-			HANDLE_RET(ret, idx);
-		} else if (PCP_TIMEOUT_CNT == item) {
-			for (j = 0; j < nr_cpu_ids; j++) {
-				pval = (u64*)&stats_data.pcp_timeout_cnt[j];
-				ret = snprintf(&buf[idx], len - idx, "%s[%d]:%llu\n",
-							stats_str[item], j, *pval);
-				HANDLE_RET(ret, idx);
-			}
-		} else if (PCP_LDSQ_CNT == item) {
-			for (j = 0; j < nr_cpu_ids; j++) {
-				pval = (u64*)&stats_data.pcp_ldsq_count[j];
-				ret = snprintf(&buf[idx], len - idx, "%s[%d]:%llu,%llu\n",
-						stats_str[item], j, pval[0], pval[1]);
-				HANDLE_RET(ret, idx);
-			}
-		} else if (PCP_ENQL_CNT == item) {
-			for (j = 0; j < nr_cpu_ids; j++) {
-				pval = (u64*)&stats_data.pcp_enql_cnt[j];
-				ret = snprintf(&buf[idx], len - idx, "%s[%d]:%llu\n",
-						stats_str[item], j, *pval);
-				HANDLE_RET(ret, idx);
-			}
-		}
-		else {}
-	}
-
-
-	if (!md_info) {
-		buf[idx] = '\0';
-		return;
-	}
-
-	ret = snprintf(&buf[idx], len - idx, "\n\n------------minidump stats :---------------\n");
-	HANDLE_RET(ret, idx);
-
-	for (i = 0; i < MAX_SWITCHS; i++) {
-		ret = snprintf(&buf[idx], len - idx,
-				"sw_rec[%d] = %llu %llu %llu %llu\n", i,
-				md_info->kern_dump.sw_rec[i].switch_at,
-				md_info->kern_dump.sw_rec[i].is_success,
-				md_info->kern_dump.sw_rec[i].end_state,
-				md_info->kern_dump.sw_rec[i].switch_reason);
-		HANDLE_RET(ret, idx);
-	}
-	ret = snprintf(&buf[idx], len - idx, "sw_idx = %llu\n", md_info->kern_dump.sw_idx);
-	HANDLE_RET(ret, idx);
-
-	for (i = 0; i < MAX_EXCEP_ID; i++) {
-		ret = snprintf(&buf[idx], len - idx,
-				"excep[%d] = %llu %llu %llu %llu %llu\n", i,
-				md_info->kern_dump.excep_rec[i][0],
-				md_info->kern_dump.excep_rec[i][1],
-				md_info->kern_dump.excep_rec[i][2],
-				md_info->kern_dump.excep_rec[i][3],
-				md_info->kern_dump.excep_rec[i][4]);
-		HANDLE_RET(ret, idx);
-
-		ret = snprintf(&buf[idx], len - idx, "excep_idx[%d] = %llu\n",
-					i, md_info->kern_dump.excep_idx[i]);
-		HANDLE_RET(ret, idx);
-	}
-
-	buf[idx] = '\0';
-}
-
-enum cpu_type
-{
-	LITTLE,
-	BIG,
-	PARTIAL,
-	EXCLUSIVE,
-	EX_FREE,
-	INVALID
-};
-
-enum dsq_type
-{
-	GLOBAL_DSQ,
-	PCP_DSQ,
-	OTHER,
-	MAX_DSQ_TYPE,
-};
-
-static enum cpu_type cpu_cluster(int cpu)
-{
-	int exclusive = 0;
-
-	trace_android_vh_scx_cpu_exclusive(cpu, &exclusive);
-	if (exclusive) {
-		return EXCLUSIVE;
-	} else {
-		if (cpumask_test_cpu(cpu, iso_masks.little))
-			return LITTLE;
-		else if (cpumask_test_cpu(cpu, iso_masks.big))
-			return BIG;
-		else if (cpumask_test_cpu(cpu, iso_masks.partial))
-			return PARTIAL;
-		else if (cpumask_test_cpu(cpu, iso_masks.exclusive))
-			return EXCLUSIVE;
-		else if (cpumask_test_cpu(cpu, iso_masks.ex_free))
-			return EX_FREE;
-	}
-	return INVALID;
-}
-
-static enum dsq_type get_dsq_type(struct scx_dispatch_q *dsq)
-{
-	if (!dsq)
-		return OTHER;
-
-	if ((dsq->id & SCX_DSQ_FLAG_BUILTIN) &&
-		((dsq->id & 0xff) >= GDSQS_ID_BASE) &&
-		((dsq->id & 0xff) < MAX_GLOBAL_DSQS))
-		return GLOBAL_DSQ;
-
-	if ((dsq->id & SCX_DSQ_FLAG_BUILTIN) &&
-		((dsq->id & 0xff) >= MAX_GLOBAL_DSQS) &&
-		((dsq->id & 0xff) < max_ext_dsq_internal_id))
-		return PCP_DSQ;
-
-	return OTHER;
-}
-
-static int dsq_id_to_internal(struct scx_dispatch_q *dsq)
-{
-	enum dsq_type type;
-
-	type = get_dsq_type(dsq);
-	switch (type) {
-	case GLOBAL_DSQ:
-	case PCP_DSQ:
-		return (dsq->id & 0xff) - GDSQS_ID_BASE;
-	default:
-		return -1;
-	}
-	return -1;
-}
-
-static void update_cpus_idle(bool set, struct cpumask *mask)
-{
-	int cpu;
-	struct rq *rq;
-
-	if (set) {
-		for_each_cpu(cpu, mask) {
-			rq = cpu_rq(cpu);
-			if (is_idle_task(rq->curr))
-				cpumask_set_cpu(cpu, idle_masks.cpu);
-		}
-	}
-	else {
-		cpumask_andnot(idle_masks.cpu, idle_masks.cpu, mask);
-	}
-}
-
-static void set_partial_status(bool enable, bool little, bool big)
-{
-	WRITE_ONCE(partial_enable, enable);
-	WRITE_ONCE(l_need_rescue, little);
-	WRITE_ONCE(b_need_rescue, big);
-}
-
-static bool is_little_need_rescue(void)
-{
-	return READ_ONCE(l_need_rescue);
-}
-
-static bool is_big_need_rescue(void)
-{
-	return READ_ONCE(b_need_rescue);
-}
-
-static bool is_partial_enabled(void)
-{
-	return READ_ONCE(partial_enable);
-}
-
-static bool is_partial_cpu(int cpu)
-{
-	return cpumask_test_cpu(cpu, iso_masks.partial);
-}
-
-static void set_iso_par_free(bool enable)
-{
-	WRITE_ONCE(isolate_ctrl, enable);
-}
-
-static bool is_iso_par_free(void)
-{
-	return READ_ONCE(isolate_ctrl);
-}
-
-static bool skip_update_idle(void)
-{
-	int cpu = smp_processor_id();
-	enum cpu_type type = cpu_cluster(cpu);
-
-	if ((type == EXCLUSIVE && !is_iso_par_free()) ||
-		/* partial enable may changed during idle, it doesn't matter. */
-		(!is_partial_enabled() && type == PARTIAL))
-		return true;
-
-	return false;
-}
-
-static void init_isolate_cpus(void)
-{
-	WARN_ON(!alloc_cpumask_var(&iso_masks.ex_free, GFP_KERNEL));
-	WARN_ON(!alloc_cpumask_var(&iso_masks.partial, GFP_KERNEL));
-	WARN_ON(!alloc_cpumask_var(&iso_masks.exclusive, GFP_KERNEL));
-	WARN_ON(!alloc_cpumask_var(&iso_masks.big, GFP_KERNEL));
-	WARN_ON(!alloc_cpumask_var(&iso_masks.little, GFP_KERNEL));
-	cpumask_set_cpu(0, iso_masks.little);
-	cpumask_set_cpu(1, iso_masks.little);
-	cpumask_set_cpu(2, iso_masks.little);
-	cpumask_set_cpu(3, iso_masks.little);
-	cpumask_set_cpu(4, iso_masks.big);
-	cpumask_set_cpu(5, iso_masks.big);
-	cpumask_set_cpu(6, iso_masks.big);
-	cpumask_set_cpu(7, iso_masks.big);
-}
-
-extern spinlock_t css_set_lock;
-
-static struct cgroup *cgroup_ancestor_l1(struct cgroup *cgrp)
-{
-	int i;
-	struct cgroup *anc;
-
-	spin_lock_irq(&css_set_lock);
-	for (i = 0; i < cgrp->level; i++) {
-		anc = cgrp->ancestors[i];
-		if (CREATE_DSQ_LEVEL_WITHIN != anc->level)
-			continue;
-		cgroup_get(anc);
-		spin_unlock_irq(&css_set_lock);
-		return anc;
-	}
-	spin_unlock_irq(&css_set_lock);
-	scx_err(NO_CGROUP_L1, "<fatal>:error cgroup = %s\n", cgrp->kn->name);
-	return NULL;
-}
-
-static bool is_pcp_rt(struct task_struct *p)
-{
-	return rt_prio(p->prio) && (1 == p->nr_cpus_allowed);
-}
-
-static bool is_pcp_idx(int idx)
-{
-	return idx >= MAX_GLOBAL_DSQS;
-}
-
-static bool is_critical_system_task(struct task_struct *p)
-{
-	int sp_dl = p->scx->sched_prop & SCHED_PROP_DEADLINE_MASK;
-
-	return (p->prio < (MAX_RT_PRIO >> 1) &&
-		(sp_dl < SCHED_PROP_DEADLINE_LEVEL3));
-}
-
-#define ISOLATE_TASK_TOP_BIT	(1 << 17)
-#define PIPELINE_TASK_TOP_BIT   (1 << 9)
-
-static bool is_pipeline_task(struct task_struct *p)
-{
-        return (get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT);
-}
-
-static bool is_isolate_task(struct task_struct *p)
-{
-	return (get_top_task_prop(p) & ISOLATE_TASK_TOP_BIT);
-}
-
-static bool is_critical_app_task_without_isolate(struct task_struct *p)
-{
-	return task_is_top_task(p) && !is_isolate_task(p);
-}
-
-static int find_idx_from_task(struct task_struct *p)
-{
-	int idx, cpu;
-	int sp_dl;
-	struct task_group *tg = p->sched_task_group;
-
-	if (1 == p->nr_cpus_allowed || is_migration_disabled(p)) {
-		cpu = cpumask_any(p->cpus_ptr);
-		idx = cpu + MAX_GLOBAL_DSQS;
-		return idx;
-	}
-
-	if (test_ti_thread_flag(&p->thread_info, TIF_32BIT)) {
-		cpu = task_cpu(p);
-		if (cpumask_test_cpu(cpu, system_32bit_el0_cpumask())) {
-			idx = cpu + MAX_GLOBAL_DSQS;
-			return idx;
-		} else {
-			WARN_ON(1);
-		}
-	}
-
-	if (is_critical_system_task(p)) {
-		idx = SCHED_PROP_DEADLINE_LEVEL0;
-		goto done;
-	}
-
-	if (is_critical_app_task_without_isolate(p)) {
-		idx = SCHED_PROP_DEADLINE_LEVEL1;
-		goto done;
-	}
-
-	sp_dl = sched_get_dsq_id(p);
-	if (sp_dl) {
-		idx = sp_dl;
-		goto done;
-	}
-
-	if (rt_prio(p->prio)) {
-		idx = SCHED_PROP_DEADLINE_LEVEL3;
-		goto done;
-	}
-
-	if (tg && tg->css.cgroup) {
-		idx = tg->scx_deadline_idx;
-	} else {
-		idx = DEFAULT_CGROUP_DL_IDX;
-	}
-
-done:
-	if (idx < 0 || idx >= MAX_GLOBAL_DSQS) {
-		scx_deferred_err(DSQ_ID_ERR, "<error> : idx error, idx = %d-----\n", idx);
-		idx = DEFAULT_CGROUP_DL_IDX;
-	}
-	return idx;
-}
-
-static struct scx_dispatch_q* find_dsq_from_task(struct task_struct *p)
-{
-        int idx;
-	unsigned long flags;
-	struct scx_dispatch_q *dsq;
-
-        if (!p)
-                return NULL;
-
-        idx = find_idx_from_task(p);
-	if(is_pcp_idx(idx)) {
-		idx -= MAX_GLOBAL_DSQS;
-                dsq = &per_cpu(pcp_ldsq, idx);
-		p->scx->gdsq_idx = dsq_id_to_internal(dsq);
-		slim_stats_record(PCP_LDSQ_CNT, 0, 0, idx);
-	} else {
-		dsq = &gdsqs[idx];
-                p->scx->gdsq_idx = idx;
-		slim_stats_record(GDSQ_CNT, 0, idx, 0);
-	}
-
-	raw_spin_lock_irqsave(&dsq->lock, flags);
-        if (list_empty(&dsq->fifo)) {
-                dsq->last_consume_at = jiffies;
-        }
-	raw_spin_unlock_irqrestore(&dsq->lock, flags);
-
-        return dsq;
-}
-
-
-bool consume_dispatch_q(struct rq *rq, struct rq_flags *rf,
-                               struct scx_dispatch_q *dsq);
-
-static void set_partial_rescue(bool p_state, bool l_over, bool b_over)
-{
-	set_partial_status(p_state, l_over, b_over);
-	update_cpus_idle(p_state, iso_masks.partial);
-	scx_internal_systrace("C|9999|partial_enable|%d\n", is_partial_enabled());
-	scx_internal_systrace("C|9999|l_need_rescue|%d\n", is_little_need_rescue());
-	scx_internal_systrace("C|9999|b_need_rescue|%d\n", is_big_need_rescue());
-}
-
-static void free_isocpu(bool enable)
-{
-	set_iso_par_free(enable);
-	update_cpus_idle(enable, iso_masks.ex_free);
-	scx_internal_systrace("C|9999|free_iso|%d\n", is_iso_par_free());
-}
-
-static inline unsigned int get_scaling_max_freq(unsigned int cpu)
-{
-	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
-
-	return (policy == NULL) ? 0 : policy->max;
-}
-
-static inline unsigned int get_cpuinfo_max_freq(unsigned int cpu)
-{
-	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
-
-	return (policy == NULL) ? 0 : policy->cpuinfo.max_freq;
-}
-
-static u64 get_cpus_max_util(struct cpumask *mask)
-{
-	int cpu;
-	u64 max = 0;
-	u64 util, ratio;
-	unsigned long effective_cap = 0;
-
-	for_each_cpu(cpu, mask) {
-		trace_android_vh_get_util(cpu, NULL, &util);
-
-        /* if max freq is 0, effective_cap use arch_scale_cpu_capacity*/
-		if (unlikely(!get_scaling_max_freq(cpu) || !get_cpuinfo_max_freq(cpu)))
-			effective_cap = arch_scale_cpu_capacity(cpu);
-		else
-			effective_cap = arch_scale_cpu_capacity(cpu)*get_scaling_max_freq(cpu) / get_cpuinfo_max_freq(cpu);
-
-		ratio = util * 100 / effective_cap;
-		scx_info_systrace("C|9999|Cpu%d_util|%llu\n", cpu, util);
-		scx_info_systrace("C|9999|Cpu%d_cap|%llu\n", cpu, (u64)arch_scale_cpu_capacity(cpu));
-		scx_info_systrace("C|9999|Cpu%d_effective_cap|%llu\n", cpu, (u64)effective_cap);
-
-		if (ratio > 100)
-			ratio = 100;
-
-        if (ratio > max)
-            max = ratio;
-    }
-	return max;
-}
-
-static bool cluster_need_rescue(struct cpumask *mask, int hres)
-{
-	return get_cpus_max_util(mask) > hres;
-}
-
-void partial_dynamic_ctrl(void)
-{
-	u64 lmax = 0, bmax = 0;
-	bool l_over, l_under, b_over, b_under;
-	static bool last_l_over = false, last_b_over = false;
-	static unsigned long last_check;
-
-	/* Check partial every jiffies. need lock? */
-	if (time_before_eq(jiffies, READ_ONCE(last_check)))
-		return;
-
-	WRITE_ONCE(last_check, jiffies);
-
-	lmax = get_cpus_max_util(iso_masks.little);
-	l_over = lmax > parctrl_high_ratio_l;
-	l_under = lmax < parctrl_low_ratio_l;
-
-	bmax = get_cpus_max_util(iso_masks.big);
-	b_over = bmax > parctrl_high_ratio;
-	b_under = bmax < parctrl_low_ratio;
-
-	if (is_partial_enabled() && (l_over || b_over)) {
-		if (last_l_over != l_over || last_b_over != b_over)
-			set_partial_rescue(true, l_over, b_over);
-	}
-	else if (!is_partial_enabled() && (l_over || b_over)) {
-		set_partial_rescue(true, l_over, b_over);
-		scx_info_trace("<par>bmax = %llu, lmax = %llu\n", bmax, lmax);
-	} else if (is_partial_enabled() && l_under && b_under) {
-		set_partial_rescue(false, false, false);
-	} else {}
-	last_l_over = l_over;
-	last_b_over = b_over;
-
-	if (is_partial_enabled()) {
-		bmax = get_cpus_max_util(iso_masks.partial);
-		if (!is_iso_par_free() && bmax > isoctrl_high_ratio) {
-			scx_info_trace("<par>partial max = %llu\n", bmax);
-			free_isocpu(true);
-		}
-		else if (is_iso_par_free() && bmax < isoctrl_low_ratio)
-			free_isocpu(false);
-	} else if (is_iso_par_free()) {
-		free_isocpu(false);
-	}
-}
-
-static inline void slim_trace_show_cpu_consume_dsq_idx(unsigned int cpu, unsigned int idx)
-{
-	scx_internal_systrace("C|9999|Cpu%d_dsq_id|%d\n", cpu, idx);
-}
-
-static int consume_target_dsq(struct rq *rq, struct rq_flags *rf, unsigned int idx)
-{
-	if (idx < 0 || idx >= max_ext_dsq_internal_id)
-		return 0;
-
-	if (consume_dispatch_q(rq, rf, &gdsqs[idx])) {
-		slim_stats_record(GDSQ_CNT, 1, idx, 0);
-		return 1;
-	}
-	return 0;
-}
-
-static int consume_period_dsq(struct rq *rq, struct rq_flags *rf)
-{
-        int i;
-
-        for (i = 0; i < NON_PERIOD_START; i++) {
-                if (consume_dispatch_q(rq, rf, &gdsqs[i])) {
-			slim_stats_record(GDSQ_CNT, 1, i, 0);
-                        return 1;
-                }
-        }
-        return 0;
-}
-
-static void update_timeout_stats(struct rq *rq, struct scx_dispatch_q *dsq, u64 deadline)
-{
-	struct sched_ext_entity *entity;
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&dsq->lock, flags);
-	if (list_empty(&dsq->fifo))
-		goto clear_timeout;
-
-	entity = list_first_entry(&dsq->fifo, struct sched_ext_entity, dsq_node.fifo);
-	if (time_before_eq(jiffies, entity->runnable_at + msecs_to_jiffies(deadline)))
-		goto clear_timeout;
-
-	raw_spin_unlock_irqrestore(&dsq->lock, flags);
-	scx_info_trace("<timeout>dsq[%d] still timeout task-%s, "
-				"jiffies = %lu, deadline = %lu, runnable at = %lu\n",
-				dsq_id_to_internal(dsq), entity->task->comm,
-				jiffies, msecs_to_jiffies(deadline), entity->runnable_at);
-	scx_info_systrace("C|9999|dsq_%d_timeout|%d\n", dsq_id_to_internal(dsq), 1);
-	return;
-
-clear_timeout:
-	scx_info_trace("<timeout>dsq[%d] clear timeout\n",
-				dsq_id_to_internal(dsq));
-	scx_info_systrace("C|9999|dsq_%d_timeout|%d\n", dsq_id_to_internal(dsq), 0);
-	dsq->is_timeout = false;
-	slim_stats_record(PCP_TIMEOUT_CNT, 0, 0, cpu_of(rq));
-	raw_spin_unlock_irqrestore(&dsq->lock, flags);
-}
-
-static void systrace_output_rtime_state(struct scx_dispatch_q *dsq, int rtime)
-{
-	scx_info_systrace("C|9999|dsq%d_rtime|%d\n", dsq_id_to_internal(dsq), rtime);
-}
-
-static int consume_pcp_dsq(struct rq *rq, struct rq_flags *rf, bool any)
-{
-        bool is_timeout;
-        int cpu = cpu_of(rq);
-        unsigned long flags;
-        struct scx_dispatch_q *dsq = &per_cpu(pcp_ldsq, cpu);
-
-        raw_spin_lock_irqsave(&dsq->lock, flags);
-        is_timeout = dsq->is_timeout;
-        raw_spin_unlock_irqrestore(&dsq->lock, flags);
-
-	/*
-	 * dsq->is_timeout may change here, let it be.
-	 * it won't cause serious problems.
-	 * the same for consume_dispatch_q later.
-	 */
-	if (!is_timeout && !any)
-		return 0;
-
-	if (consume_dispatch_q(rq, rf, dsq)) {
-		if (is_timeout) {
-			scx_info_trace("<timeout>dsq[%d] consume a pcp timeout task\n",
-								dsq_id_to_internal(dsq));
-			update_timeout_stats(rq, dsq, pcp_dsq_deadline);
-			slim_stats_record(PCP_TIMEOUT_CNT, 0, 0, cpu);
-		}
-		slim_stats_record(PCP_LDSQ_CNT, 1, 0, cpu);
-		return 1;
-	}
-	/*
-	 * No pcp task, clear quota.
-	 */
-	if (any) {
-		if (per_cpu(pcp_info, cpu_of(rq)).pcp_round) {
-			per_cpu(pcp_info, cpu).rtime = 0;
-			per_cpu(pcp_info, cpu).pcp_round = false;
-			scx_info_systrace("C|9999|pcp_%d_round|%d\n", cpu, false);
-			systrace_output_rtime_state(&per_cpu(pcp_ldsq, cpu),
-					per_cpu(pcp_info, cpu).rtime);
-		}
-	}
-        return 0;
-}
-
-static int consume_timeout_dsq(struct rq *rq, struct rq_flags *rf, struct cluster_ctx *ctx)
-{
-	int i;
-	bool is_timeout;
-	unsigned long flags;
-
-	/* Third param <false> means only consume timeout pcp dsq. */
-	if (consume_pcp_dsq(rq, rf, false))
-		return 1;
-
-	for(i = ctx->lower; i < ctx->upper; i++) {
-		raw_spin_lock_irqsave(&gdsqs[i].lock, flags);
-                is_timeout = gdsqs[i].is_timeout;
-                raw_spin_unlock_irqrestore(&gdsqs[i].lock, flags);
-		/* gdsqs[i].is_timeout may change here, let it be... */
-		if (is_timeout) {
-			/*
-			 * consume_dispatch_q will acquire dsq-lock,
-			 * So cannot keep lock here, annoy enough.
-			 * may rewrite a consume_dispatch_q_locked, TODO.
-			 */
-                        if (consume_dispatch_q(rq, rf, &gdsqs[i])) {
-				scx_info_trace("<timeout>dsq[%d] consume a timeout task\n", i);
-                                slim_stats_record(TIMEOUT_CNT, ctx->tidx, 0, 0);
-				update_timeout_stats(rq, &gdsqs[i], SCX_BPF_DSQS_DEADLINE[i]);
-                                return 1;
-                        }
-                }
-	}
-	return 0;
-}
-
-static int check_pcp_dsq_round(struct rq *rq, struct rq_flags *rf)
-{
-	if (per_cpu(pcp_info, cpu_of(rq)).pcp_round) {
-		if (consume_pcp_dsq(rq, rf, true))
-			return 1;
-	}
-	return 0;
-}
-
-static int check_non_period_dsq_phase(struct rq *rq, struct rq_flags *rf,
-						     int tmp, int cidx, int tidx)
-{
-	unsigned long flags;
-
-	if (consume_dispatch_q(rq, rf, &gdsqs[tmp])) {
-		if (tmp != cidx) {
-			spin_lock(&sinfo.lock);
-			sinfo.curr_idx[tidx] = tmp;
-			spin_unlock(&sinfo.lock);
-			scx_info_systrace("C|9999|cidx_%d|%d\n", tidx, sinfo.curr_idx[tidx]);
-			slim_stats_record(SWITCH_IDX, 0, 0, 0);
-		}
-		slim_stats_record(GDSQ_CNT, 1, tmp, 0);
-
-		raw_spin_lock_irqsave(&gdsqs[tmp].lock, flags);
-		gdsqs[tmp].last_consume_at = jiffies;
-		raw_spin_unlock_irqrestore(&gdsqs[tmp].lock, flags);
-		return 1;
-	}
-	return 0;
-
-}
-
-static int get_cidx(struct cluster_ctx *ctx)
-{
-	int cidx;
-
-	spin_lock(&sinfo.lock);
-	cidx = sinfo.curr_idx[ctx->tidx];
-	if (cidx < ctx->lower || cidx >= ctx->upper) {
-		sinfo.curr_idx[ctx->tidx] = ctx->lower;
-		scx_info_systrace("C|9999|cidx_%d|%d\n", ctx->tidx, sinfo.curr_idx[ctx->tidx]);
-		slim_stats_record(ERR_IDX, ctx->tidx + 3, 0, 0);
-		cidx = sinfo.curr_idx[ctx->tidx];
-	}
-	spin_unlock(&sinfo.lock);
-
-	return cidx;
-}
-
-
-static int gen_cluster_ctx(struct cluster_ctx* ctx, enum cpu_type type)
-{
-	switch (type) {
-	case PARTIAL:
-		if (!is_partial_enabled())
-			return -1;
-		fallthrough;
-#ifdef CLUSTER_SEPARATE
-        case BIG:
-                ctx->lower = NON_PERIOD_START;
-                ctx->upper = CLUSTER_SEPARATE_IDX;
-                if (!cpumask_available(iso_masks.little) || cpumask_empty(iso_masks.little)) {
-                    pr_debug("<hmbird sched> gen_cluster_ctx iso_masks.little first is %d", cpumask_first(iso_masks.little));
-                    ctx->upper = NON_PERIOD_END;
-                }
-                ctx->tidx = 0;
-                break;
-        case LITTLE:
-                ctx->lower = CLUSTER_SEPARATE_IDX;
-                ctx->upper = NON_PERIOD_END;
-                if (!cpumask_available(iso_masks.big) || cpumask_empty(iso_masks.big)) {
-                    pr_debug("<hmbird sched> gen_cluster_ctx iso_masks.big first is %d", cpumask_first(iso_masks.big));
-                    ctx->lower = NON_PERIOD_START;
-                }
-                ctx->tidx = 1;
-                break;
-#else
-	case BIG:
-/*		ctx->lower = NON_PERIOD_START;
-                ctx->upper = NON_PERIOD_END;
-                ctx->tidx = 0;
-		break;
-*/
-	case LITTLE:
-		ctx->lower = NON_PERIOD_START;
-		ctx->upper = NON_PERIOD_END;
-		ctx->tidx = 0;
-		break;
-#endif
-        default:
-		scx_deferred_err(CPU_NO_MASK, "can't find cpu cluster\n");
-		return -1;
-	}
-	return 0;
-}
-
-static int consume_non_period_dsq(struct rq *rq, struct rq_flags *rf, enum cpu_type type)
-{
-	struct cluster_ctx ctx;
-        int cidx;
-        int tmp;
-
-	if (gen_cluster_ctx(&ctx, type))
-		return 0;
-
-	if (consume_timeout_dsq(rq, rf, &ctx))
-		return 1;
-
-	cidx = get_cidx(&ctx);
-	tmp = cidx;
-	do {
-		if (check_pcp_dsq_round(rq, rf))
-			return 1;
-		if (check_non_period_dsq_phase(rq, rf, tmp, cidx, ctx.tidx))
-			return 1;
-		spin_lock(&sinfo.lock);
-		sinfo.rtime[tmp] = 0;
-		systrace_output_rtime_state(&gdsqs[tmp], sinfo.rtime[tmp]);
-		tmp++;
-		if (tmp >= ctx.upper) {
-			atomic64_inc(&pcp_dsq_round);
-			scx_info_systrace("C|9999|pcp_dsq_round|%lld\n", atomic64_read(&pcp_dsq_round));
-			tmp = ctx.lower;
-		}
-		spin_unlock(&sinfo.lock);
-	} while (tmp != cidx);
-
-	return consume_pcp_dsq(rq, rf, true);
-}
-
-
-static int b_rescue_l, l_rescue_b;
-static bool consume_hmbird_global_dsq(struct rq *rq, struct rq_flags *rf)
-{
-	enum cpu_type type = cpu_cluster(cpu_of(rq));
-	int period_allowed = 1;
-	int non_period_allowed = 1;
-
-	trace_android_vh_scx_consume_dsq_allowed(rq, rf, SCHED_EXT_DSQ_TYPE_PERIOD, &period_allowed);
-	trace_android_vh_scx_consume_dsq_allowed(rq, rf, SCHED_EXT_DSQ_TYPE_NON_PERIOD, &non_period_allowed);
-
-	switch (type) {
-		case EX_FREE:
-            if (consume_period_dsq(rq, rf))
-                return 1;
-            if (consume_non_period_dsq(rq, rf, BIG))
-                return 1;
-            if (is_little_need_rescue())
-                if (consume_non_period_dsq(rq, rf, LITTLE))
-                    return 1;
-            break;
-		case EXCLUSIVE:
-			if (!is_iso_par_free()) {
-				if (consume_pcp_dsq(rq, rf, true))
-					return 1;
-				break;
-			}
-			/* Only non-period task can run on isolate cpus */
-			if (!READ_ONCE(iso_free_rescue)) {
-				if (is_big_need_rescue())
-					if (consume_non_period_dsq(rq, rf, BIG))
-						return 1;
-				if (is_little_need_rescue())
-					if (consume_non_period_dsq(rq, rf, LITTLE))
-						return 1;
-			} else {
-			/* Free run, can run on any task. */
-				if (consume_period_dsq(rq, rf))
-					return 1;
-				if (consume_non_period_dsq(rq, rf, BIG))
-					return 1;
-				if (consume_non_period_dsq(rq, rf, LITTLE))
-					return 1;
-			}
-            if (consume_pcp_dsq(rq, rf, true))
-                return 1;
-			break;
-		case PARTIAL:
-			if (!is_partial_enabled()) {
-				if (consume_pcp_dsq(rq, rf, true))
-					return 1;
-				return 0;
-			}
-			if (is_big_need_rescue()) {
-				if (period_allowed && consume_period_dsq(rq, rf))
-					return 1;
-				if (non_period_allowed && consume_non_period_dsq(rq, rf, BIG))
-					return 1;
-			}
-			if (is_little_need_rescue()) {
-				if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL0))
-					return 1;
-				if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL2))
-					return 1;
-				if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL3))
-					return 1;
-				if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL4))
-					return 1;
-				if (non_period_allowed && consume_non_period_dsq(rq, rf, LITTLE))
-					return 1;
-			}
-            if (consume_pcp_dsq(rq, rf, true))
-                return 1;
-			break;
-
-		case BIG:
-			if (period_allowed && consume_period_dsq(rq, rf))
-				return 1;
-			if (non_period_allowed && consume_non_period_dsq(rq, rf, type))
-				return 1;
-			if (is_iso_par_free() || (is_little_need_rescue() &&
-				!cluster_need_rescue(iso_masks.big, parctrl_high_ratio))) {
-				if (consume_non_period_dsq(rq, rf, LITTLE)) {
-					scx_internal_systrace("C|9999|b_rescue_l|%d\n", b_rescue_l++);
-					return 1;
-				}
-			}
-			break;
-
-		case LITTLE:
-			if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL0))
-				return 1;
-			if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL2))
-				return 1;
-			if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL3))
-				return 1;
-			if (consume_target_dsq(rq, rf, SCHED_PROP_DEADLINE_LEVEL4))
-				return 1;
-
-			if (non_period_allowed && consume_non_period_dsq(rq, rf, type))
-				return 1;
-
-			if (is_iso_par_free() || (is_big_need_rescue() &&
-				!cluster_need_rescue(iso_masks.little, parctrl_high_ratio_l))) {
-				if (consume_non_period_dsq(rq, rf, BIG)) {
-					scx_internal_systrace("C|9999|l_rescue_b|%d\n", l_rescue_b++);
-					return 1;
-				}
-			}
-			break;
-
-		default:
-			break;
-	}
-	return 0;
-}
-
-static int consume_dispatch_global(struct rq *rq, struct rq_flags *rf)
-{
-	return consume_hmbird_global_dsq(rq, rf);
-}
-
-
-static void update_runningtime(struct rq *rq, struct task_struct *p, unsigned long exec_time)
-{
-	int idx;
-
-	/* which dsq belongs to while task enqueue, task will consume its running time. */
-	idx = p->scx->gdsq_idx;
-	/* Only non-period dsq share running time between each other. */
-	if (idx < NON_PERIOD_START || idx >= max_ext_dsq_internal_id)
-		return;
-
-	if (idx >= MAX_GLOBAL_DSQS) {
-		per_cpu(pcp_info, cpu_of(rq)).rtime += exec_time;
-		systrace_output_rtime_state(&per_cpu(pcp_ldsq, cpu_of(rq)),
-					per_cpu(pcp_info, cpu_of(rq)).rtime);
-	}
-	else {
-		spin_lock(&sinfo.lock);
-		sinfo.rtime[idx] += exec_time;
-		spin_unlock(&sinfo.lock);
-		systrace_output_rtime_state(&gdsqs[idx], sinfo.rtime[idx]);
-	}
-}
-
-static void update_dsq_idx(struct rq *rq, struct task_struct *p, enum cpu_type type)
-{
-	int cidx;
-	struct cluster_ctx ctx;
-	int cpu = cpu_of(rq);
-
-	if (gen_cluster_ctx(&ctx, type))
-		return;
-
-	spin_lock(&sinfo.lock);
-	cidx = sinfo.curr_idx[ctx.tidx];
-	if (cidx < ctx.lower || cidx >= ctx.upper) {
-		sinfo.curr_idx[ctx.tidx] = ctx.lower;
-		scx_info_systrace("C|9999|cidx_%d|%d\n", ctx.tidx, sinfo.curr_idx[ctx.tidx]);
-		slim_stats_record(ERR_IDX, ctx.tidx, 0, 0);
-		cidx = sinfo.curr_idx[ctx.tidx];
-	}
-
-	while(1) {
-		if (per_cpu(pcp_info, cpu).pcp_round) {
-			if (per_cpu(pcp_info, cpu).rtime >= pcp_dsq_quota) {
-				scx_info_trace("<non> : cpu[%d] pcp_dsq_round is full, rtime = %d \n",
-								cpu, per_cpu(pcp_info, cpu).rtime);
-				per_cpu(pcp_info, cpu).rtime = 0;
-				per_cpu(pcp_info, cpu).pcp_round = false;
-				scx_info_systrace("C|9999|pcp_%d_round|%d\n", cpu, false);
-				systrace_output_rtime_state(&per_cpu(pcp_ldsq, cpu),
-						per_cpu(pcp_info, cpu_of(rq)).rtime);
-			}
-		}
-		if (sinfo.rtime[cidx] < dsq_quota[cidx])
-			break;
-
-		/* clear current dsq rtime */
-		sinfo.rtime[cidx] = 0;
-		systrace_output_rtime_state(&gdsqs[cidx], sinfo.rtime[cidx]);
-
-		sinfo.curr_idx[ctx.tidx]++;
-		scx_info_systrace("C|9999|cidx_%d|%d\n", ctx.tidx, sinfo.curr_idx[ctx.tidx]);
-		if (sinfo.curr_idx[ctx.tidx] >= ctx.upper) {
-			atomic64_inc(&pcp_dsq_round);
-			scx_info_systrace("C|9999|pcp_dsq_round|%lld\n", atomic64_read(&pcp_dsq_round));
-			sinfo.curr_idx[ctx.tidx] = ctx.lower;
-			scx_info_systrace("C|9999|cidx_%d|%d\n", ctx.tidx, sinfo.curr_idx[ctx.tidx]);
-		}
-		cidx = sinfo.curr_idx[ctx.tidx];
-		slim_stats_record(SWITCH_IDX, 1, 0, 0);
-	}
-	spin_unlock(&sinfo.lock);
-}
-
-static void update_dispatch_dsq_info(struct rq *rq, struct task_struct *p)
-{
-	enum cpu_type type;
-	if (!rq || !p)
-		return;
-
-	type = cpu_cluster(cpu_of(rq));
-	/* rescue mode don't account running time, TODO. */
-	switch(type) {
-	case PARTIAL:
-		return;
-	case EXCLUSIVE:
-		return;
-	case EX_FREE:
-		return;
-	default:
-		break;
-        }
-	update_dsq_idx(rq, p, type);
-}
-
-
-static bool scan_dsq_timeout(struct rq *rq, struct scx_dispatch_q *dsq, u64 deadline)
-{
-	struct sched_ext_entity *entity;
-	int dsq_id;
-
-	raw_spin_lock(&dsq->lock);
-	if (list_empty(&dsq->fifo) || dsq->is_timeout) {
-		raw_spin_unlock(&dsq->lock);
-		return false;
-	}
-
-	entity = list_first_entry(&dsq->fifo, struct sched_ext_entity, dsq_node.fifo);
-	if (!entity) {
-		scx_deferred_err(SCAN_ENTITY_NULL, "<error> : entity is NULL, dsq->id = %llu\n", dsq->id);
-		raw_spin_unlock(&dsq->lock);
-		return false;
-	}
-
-	if (time_before_eq(jiffies, entity->runnable_at + msecs_to_jiffies(deadline))) {
-		raw_spin_unlock(&dsq->lock);
-		return false;
-	}
-
-	dsq->is_timeout = true;
-	dsq_id = dsq_id_to_internal(dsq);
-	scx_info_trace("<timeout>dsq[%d] has timeout task-%s, jiffies = %lu, runnable at = %lu\n",
-						dsq_id, entity->task->comm,
-						jiffies, entity->runnable_at);
-	scx_info_systrace("C|9999|dsq_%d_timeout|%d\n", dsq_id, 1);
-	raw_spin_unlock(&dsq->lock);
-
-	return true;
-}
-
-void scan_timeout(struct rq *rq)
-{
-	int i;
-	int cpu = cpu_of(rq);
-	struct scx_dispatch_q *dsq;
-	static u64 last_scan_at = 0;
-	static DEFINE_PER_CPU(u64, pcp_last_scan_at);
-
-	if (time_before_eq(jiffies, (unsigned long)per_cpu(pcp_last_scan_at, cpu)))
-		return;
-	per_cpu(pcp_last_scan_at, cpu) = jiffies;
-
-	dsq = &per_cpu(pcp_ldsq, cpu);
-	scan_dsq_timeout(rq, dsq, pcp_dsq_deadline);
-
-	if (time_before_eq(jiffies, (unsigned long)last_scan_at))
-		return;
-	last_scan_at = jiffies;
-
-	for (i = NON_PERIOD_START; i < NON_PERIOD_END; i++) {
-		dsq = &gdsqs[i];
-		scan_dsq_timeout(rq, dsq, SCX_BPF_DSQS_DEADLINE[i]);
-	}
-}
-
-/*******************************Initialize***********************************/
-
-void init_dsq(struct scx_dispatch_q *dsq, u64 dsq_id);
-static void init_dsq_at_boot(void)
-{
-	int i, cpu;
-
-	for (i = 0; i < MAX_GLOBAL_DSQS; i++) {
-		init_dsq(&gdsqs[i], (u64)SCX_DSQ_FLAG_BUILTIN |
-				(GDSQS_ID_BASE + i));
-        }
-	for_each_possible_cpu(cpu)
-		init_dsq(&per_cpu(pcp_ldsq, cpu), (u64)SCX_DSQ_FLAG_BUILTIN |
-				(GDSQS_ID_BASE + i + cpu));
-
-	max_ext_dsq_internal_id = GDSQS_ID_BASE + i + cpu;
-	spin_lock_init(&sinfo.lock);
-}
-
-
-static int cgrp_name_to_idx(struct cgroup *cgrp)
-{
-	int idx;
-
-	if (!cgrp)
-		return -1;
-
-	if (!strcmp(cgrp->kn->name, "display")
-			|| !strcmp(cgrp->kn->name, "multimedia"))
-		idx = 5; /* 8ms */
-	else if (!strcmp(cgrp->kn->name, "top-app")
-			|| !strcmp(cgrp->kn->name, "ss-top"))
-		idx = 6; /* 16ms */
-	else if (!strcmp(cgrp->kn->name, "ssfg")
-			|| !strcmp(cgrp->kn->name, "foreground"))
-		idx = 7; /* 32ms */
-	else if (!strcmp(cgrp->kn->name, "bg")
-			|| !strcmp(cgrp->kn->name, "log")
-			|| !strcmp(cgrp->kn->name, "dex2oat")
-			|| !strcmp(cgrp->kn->name, "background"))
-		idx = 9; /* 128ms */
-	else
-		idx = DEFAULT_CGROUP_DL_IDX; /* 64ms */
-
-	return idx;
-}
-
-static void init_root_tg(struct cgroup  *cgrp, struct task_group *tg)
-{
-	if (!cgrp || !tg)
-		return;
-	tg->scx_deadline_idx = DEFAULT_CGROUP_DL_IDX;
-}
-
-static void init_level1_tg(struct cgroup *cgrp, struct task_group *tg)
-{
-	if (!cgrp || !tg)
-		return;
-
-	if (-1 == tg->scx_deadline_idx)
-		tg->scx_deadline_idx = cgrp_name_to_idx(cgrp);
-}
-
-static void init_child_tg(struct cgroup *cgrp, struct task_group *tg)
-{
-	struct cgroup *l1cgrp;
-
-	if (!cgrp || !tg)
-		return;
-
-	l1cgrp = cgroup_ancestor_l1(cgrp);
-	if (NULL == l1cgrp) {
-		tg->scx_deadline_idx = DEFAULT_CGROUP_DL_IDX;
-		return;
-	}
-	tg->scx_deadline_idx = cgrp_name_to_idx(l1cgrp);
-}
-
-static void cgrp_dsq_idx_init(struct cgroup *cgrp, struct task_group *tg)
-{
-	switch (cgrp->level) {
-	case 0:
-		init_root_tg(cgrp, tg);
-		break;
-	case 1:
-		init_level1_tg(cgrp, tg);
-		break;
-	default:
-		init_child_tg(cgrp, tg);
-		break;
-	}
-}
-
-/**************************************************************************/
-
-static u64 tick_sched_clock;
-static DECLARE_COMPLETION(tick_sched_clock_completion);
-
-void scx_scheduler_tick(void)
-{
-	int cpu = smp_processor_id();
-	struct rq *rq = cpu_rq(cpu);
-
-	if (!atomic_cmpxchg(&set_sched_clock_prepare, true, false))
-		return;
-
-	if(unlikely(!tick_sched_clock)) {
-		/*
-		 * Let the window begin 20us prior to the tick,
-		 * that way we are guaranteed a rollover when the tick occurs.
-		 * Use rq->clock directly instead of rq_clock() since
-		 * we do not have the rq lock and
-		 * rq->clock was updated in the tick callpath.
-		 */
-		if (cmpxchg64(&tick_sched_clock, 0, rq->clock - 20000))
-			return;
-		for_each_possible_cpu(cpu) {
-			struct scx_sched_rq_stats *srq = &per_cpu(scx_sched_rq_stats, cpu);
-			srq->window_start = tick_sched_clock;
-		}
-		complete(&tick_sched_clock_completion);
-	}
-}
-
+static DEFINE_PER_CPU(struct scx_dsp_ctx, scx_dsp_ctx);
+
+void scx_bpf_dispatch(struct task_struct *p, u64 dsq_id, u64 slice,
+		      u64 enq_flags);
+void scx_bpf_kick_cpu(s32 cpu, u64 flags);
 
 struct scx_task_iter {
 	struct sched_ext_entity		cursor;
@@ -1573,6 +181,162 @@ struct scx_task_iter {
 	struct rq			*rq;
 	struct rq_flags			rf;
 };
+
+#define SCX_HAS_OP(op)	static_branch_likely(&scx_has_op[SCX_OP_IDX(op)])
+
+/* if the highest set bit is N, return a mask with bits [N+1, 31] set */
+static u32 higher_bits(u32 flags)
+{
+	return ~((1 << fls(flags)) - 1);
+}
+
+/* return the mask with only the highest bit set */
+static u32 highest_bit(u32 flags)
+{
+	int bit = fls(flags);
+	return bit ? 1 << (bit - 1) : 0;
+}
+
+/*
+ * scx_kf_mask enforcement. Some kfuncs can only be called from specific SCX
+ * ops. When invoking SCX ops, SCX_CALL_OP[_RET]() should be used to indicate
+ * the allowed kfuncs and those kfuncs should use scx_kf_allowed() to check
+ * whether it's running from an allowed context.
+ *
+ * @mask is constant, always inline to cull the mask calculations.
+ */
+static __always_inline void scx_kf_allow(u32 mask)
+{
+	/* nesting is allowed only in increasing scx_kf_mask order */
+	WARN_ONCE((mask | higher_bits(mask)) & current->scx->kf_mask,
+		  "invalid nesting current->scx->kf_mask=0x%x mask=0x%x\n",
+		  current->scx->kf_mask, mask);
+	current->scx->kf_mask |= mask;
+}
+
+static void scx_kf_disallow(u32 mask)
+{
+	current->scx->kf_mask &= ~mask;
+}
+
+#define SCX_CALL_OP(mask, op, args...)						\
+do {										\
+	if (mask) {								\
+		scx_kf_allow(mask);						\
+		scx_ops.op(args);						\
+		scx_kf_disallow(mask);						\
+	} else {								\
+		scx_ops.op(args);						\
+	}									\
+} while (0)
+
+#define SCX_CALL_OP_RET(mask, op, args...)					\
+({										\
+	__typeof__(scx_ops.op(args)) __ret;					\
+	if (mask) {								\
+		scx_kf_allow(mask);						\
+		__ret = scx_ops.op(args);					\
+		scx_kf_disallow(mask);						\
+	} else {								\
+		__ret = scx_ops.op(args);					\
+	}									\
+	__ret;									\
+})
+
+/*
+ * Some kfuncs are allowed only on the tasks that are subjects of the
+ * in-progress scx_ops operation for, e.g., locking guarantees. To enforce such
+ * restrictions, the following SCX_CALL_OP_*() variants should be used when
+ * invoking scx_ops operations that take task arguments. These can only be used
+ * for non-nesting operations due to the way the tasks are tracked.
+ *
+ * kfuncs which can only operate on such tasks can in turn use
+ * scx_kf_allowed_on_arg_tasks() to test whether the invocation is allowed on
+ * the specific task.
+ */
+#define SCX_CALL_OP_TASK(mask, op, task, args...)				\
+do {										\
+	BUILD_BUG_ON(mask & ~__SCX_KF_TERMINAL);				\
+	current->scx->kf_tasks[0] = task;					\
+	SCX_CALL_OP(mask, op, task, ##args);					\
+	current->scx->kf_tasks[0] = NULL;					\
+} while (0)
+
+#define SCX_CALL_OP_TASK_RET(mask, op, task, args...)				\
+({										\
+	__typeof__(scx_ops.op(task, ##args)) __ret;				\
+	BUILD_BUG_ON(mask & ~__SCX_KF_TERMINAL);				\
+	current->scx->kf_tasks[0] = task;					\
+	__ret = SCX_CALL_OP_RET(mask, op, task, ##args);			\
+	current->scx->kf_tasks[0] = NULL;					\
+	__ret;									\
+})
+
+#define SCX_CALL_OP_2TASKS_RET(mask, op, task0, task1, args...)			\
+({										\
+	__typeof__(scx_ops.op(task0, task1, ##args)) __ret;			\
+	BUILD_BUG_ON(mask & ~__SCX_KF_TERMINAL);				\
+	current->scx->kf_tasks[0] = task0;					\
+	current->scx->kf_tasks[1] = task1;					\
+	__ret = SCX_CALL_OP_RET(mask, op, task0, task1, ##args);		\
+	current->scx->kf_tasks[0] = NULL;					\
+	current->scx->kf_tasks[1] = NULL;					\
+	__ret;									\
+})
+
+//#include "./slim_walt.c"
+
+/* @mask is constant, always inline to cull unnecessary branches */
+static __always_inline bool scx_kf_allowed(u32 mask)
+{
+	if (unlikely(!(current->scx->kf_mask & mask))) {
+		scx_ops_error("kfunc with mask 0x%x called from an operation only allowing 0x%x",
+			      mask, current->scx->kf_mask);
+		return false;
+	}
+
+	if (unlikely((mask & (SCX_KF_INIT | SCX_KF_SLEEPABLE)) &&
+		     in_interrupt())) {
+		scx_ops_error("sleepable kfunc called from non-sleepable context");
+		return false;
+	}
+
+	/*
+	 * Enforce nesting boundaries. e.g. A kfunc which can be called from
+	 * DISPATCH must not be called if we're running DEQUEUE which is nested
+	 * inside ops.dispatch(). We don't need to check the SCX_KF_SLEEPABLE
+	 * boundary thanks to the above in_interrupt() check.
+	 */
+	if (unlikely(highest_bit(mask) == SCX_KF_CPU_RELEASE &&
+		     (current->scx->kf_mask & higher_bits(SCX_KF_CPU_RELEASE)))) {
+		scx_ops_error("cpu_release kfunc called from a nested operation");
+		return false;
+	}
+
+	if (unlikely(highest_bit(mask) == SCX_KF_DISPATCH &&
+		     (current->scx->kf_mask & higher_bits(SCX_KF_DISPATCH)))) {
+		scx_ops_error("dispatch kfunc called from a nested operation");
+		return false;
+	}
+
+	return true;
+}
+
+/* see SCX_CALL_OP_TASK() */
+static __always_inline bool scx_kf_allowed_on_arg_tasks(u32 mask,
+							struct task_struct *p)
+{
+	if (!scx_kf_allowed(__SCX_KF_RQ_LOCKED))
+		return false;
+
+	if (unlikely((p != current->scx->kf_tasks[0] &&
+		      p != current->scx->kf_tasks[1]))) {
+		scx_ops_error("called on a task not being operated on");
+		return false;
+	}
+
+	return true;
+}
 
 /**
  * scx_task_iter_init - Initialize a task iterator
@@ -1647,8 +411,7 @@ static struct task_struct *scx_task_iter_next(struct scx_task_iter *iter)
 	}
 
 	/* can't happen, should always terminate at scx_tasks above */
-	scx_deferred_err(ITER_RET_NULL, "<error> : unreachable path in scx_task_iter_next\n");
-	return NULL;
+	BUG();
 }
 
 /**
@@ -1716,7 +479,7 @@ static bool scx_ops_tryset_enable_state(enum scx_ops_enable_state to,
 
 static bool scx_ops_disabling(void)
 {
-	return false;
+	return unlikely(scx_ops_enable_state() == SCX_OPS_DISABLING);
 }
 
 /**
@@ -1736,6 +499,81 @@ static void wait_ops_state(struct task_struct *p, u64 opss)
 	} while (atomic64_read_acquire(&p->scx->ops_state) == opss);
 }
 
+/**
+ * ops_cpu_valid - Verify a cpu number
+ * @cpu: cpu number which came from a BPF ops
+ *
+ * @cpu is a cpu number which came from the BPF scheduler and can be any value.
+ * Verify that it is in range and one of the possible cpus.
+ */
+static bool ops_cpu_valid(s32 cpu)
+{
+	return likely(cpu >= 0 && cpu < nr_cpu_ids && cpu_possible(cpu));
+}
+
+/**
+ * ops_sanitize_err - Sanitize a -errno value
+ * @ops_name: operation to blame on failure
+ * @err: -errno value to sanitize
+ *
+ * Verify @err is a valid -errno. If not, trigger scx_ops_error() and return
+ * -%EPROTO. This is necessary because returning a rogue -errno up the chain can
+ * cause misbehaviors. For an example, a large negative return from
+ * ops.prep_enable() triggers an oops when passed up the call chain because the
+ * value fails IS_ERR() test after being encoded with ERR_PTR() and then is
+ * handled as a pointer.
+ */
+static int ops_sanitize_err(const char *ops_name, s32 err)
+{
+	if (err < 0 && err >= -MAX_ERRNO)
+		return err;
+
+	scx_ops_error("ops.%s() returned an invalid errno %d", ops_name, err);
+	return -EPROTO;
+}
+
+/**
+ * touch_core_sched - Update timestamp used for core-sched task ordering
+ * @rq: rq to read clock from, must be locked
+ * @p: task to update the timestamp for
+ *
+ * Update @p->scx->core_sched_at timestamp. This is used by scx_prio_less() to
+ * implement global or local-DSQ FIFO ordering for core-sched. Should be called
+ * when a task becomes runnable and its turn on the CPU ends (e.g. slice
+ * exhaustion).
+ */
+static void touch_core_sched(struct rq *rq, struct task_struct *p)
+{
+#ifdef CONFIG_SCHED_CORE
+	/*
+	 * It's okay to update the timestamp spuriously. Use
+	 * sched_core_disabled() which is cheaper than enabled().
+	 */
+	if (!sched_core_disabled())
+		p->scx->core_sched_at = rq_clock_task(rq);
+#endif
+}
+
+/**
+ * touch_core_sched_dispatch - Update core-sched timestamp on dispatch
+ * @rq: rq to read clock from, must be locked
+ * @p: task being dispatched
+ *
+ * If the BPF scheduler implements custom core-sched ordering via
+ * ops.core_sched_before(), @p->scx->core_sched_at is used to implement FIFO
+ * ordering within each local DSQ. This function is called from dispatch paths
+ * and updates @p->scx->core_sched_at if custom core-sched ordering is in effect.
+ */
+static void touch_core_sched_dispatch(struct rq *rq, struct task_struct *p)
+{
+	lockdep_assert_rq_held(rq);
+	assert_clock_updated(rq);
+
+#ifdef CONFIG_SCHED_CORE
+	if (SCX_HAS_OP(core_sched_before))
+		touch_core_sched(rq, p);
+#endif
+}
 
 static void update_curr_scx(struct rq *rq)
 {
@@ -1748,15 +586,15 @@ static void update_curr_scx(struct rq *rq)
 
 	delta_exec = now - curr->se.exec_start;
 	curr->se.exec_start = now;
-	update_runningtime(rq, curr, delta_exec);
 	curr->se.sum_exec_runtime += delta_exec;
 	account_group_exec_runtime(curr, delta_exec);
 	cgroup_account_cputime(curr, delta_exec);
 
-	if (curr->scx->slice != SCX_SLICE_INF)
+	if (curr->scx->slice != SCX_SLICE_INF) {
 		curr->scx->slice -= min(curr->scx->slice, delta_exec);
-
-	trace_sched_stat_runtime(curr, delta_exec, 0);
+		if (!curr->scx->slice)
+			touch_core_sched(rq, curr);
+	}
 }
 
 static bool scx_dsq_priq_less(struct rb_node *node_a,
@@ -1774,23 +612,19 @@ static void dispatch_enqueue(struct scx_dispatch_q *dsq, struct task_struct *p,
 			     u64 enq_flags)
 {
 	bool is_local = dsq->id == SCX_DSQ_LOCAL;
-	unsigned long flags;
 
-	scx_cond_deferred_err(ENQ_EXIST1, p->scx->dsq || !list_empty(&p->scx->dsq_node.fifo),
-					"task = %s, dsq->id = %llu\n", p->comm, dsq->id);
-	scx_cond_deferred_err(ENQ_EXIST2, (p->scx->dsq_flags & SCX_TASK_DSQ_ON_PRIQ) ||
-						!RB_EMPTY_NODE(&p->scx->dsq_node.priq),
-						"task = %s\n", p->comm);
+	WARN_ON_ONCE(p->scx->dsq || !list_empty(&p->scx->dsq_node.fifo));
+	WARN_ON_ONCE((p->scx->dsq_flags & SCX_TASK_DSQ_ON_PRIQ) ||
+		     !RB_EMPTY_NODE(&p->scx->dsq_node.priq));
 
 	if (!is_local) {
-		raw_spin_lock_irqsave(&dsq->lock, flags);
+		raw_spin_lock(&dsq->lock);
 		if (unlikely(dsq->id == SCX_DSQ_INVALID)) {
-			WRITE_ONCE(sw_type, SCX_SWITCH_ERR_DSQ);
-			scx_ops_error("<hmbird_sched>:attempting to dispatch to a destroyed dsq");
+			scx_ops_error("attempting to dispatch to a destroyed dsq");
 			/* fall back to the global dsq */
-			raw_spin_unlock_irqrestore(&dsq->lock, flags);
+			raw_spin_unlock(&dsq->lock);
 			dsq = &scx_dsq_global;
-			raw_spin_lock_irqsave(&dsq->lock, flags);
+			raw_spin_lock(&dsq->lock);
 		}
 	}
 
@@ -1829,7 +663,7 @@ static void dispatch_enqueue(struct scx_dispatch_q *dsq, struct task_struct *p,
 						 rq->curr->sched_class))
 			resched_curr(rq);
 	} else {
-		raw_spin_unlock_irqrestore(&dsq->lock, flags);
+		raw_spin_unlock(&dsq->lock);
 	}
 }
 
@@ -1843,6 +677,7 @@ static void task_unlink_from_dsq(struct task_struct *p,
 	} else {
 		list_del_init(&p->scx->dsq_node.fifo);
 	}
+
 }
 
 static bool task_linked_on_dsq(struct task_struct *p)
@@ -1853,12 +688,11 @@ static bool task_linked_on_dsq(struct task_struct *p)
 
 static void dispatch_dequeue(struct scx_rq *scx_rq, struct task_struct *p)
 {
-	unsigned long flags;
 	struct scx_dispatch_q *dsq = p->scx->dsq;
 	bool is_local = dsq == &scx_rq->local_dsq;
 
 	if (!dsq) {
-		scx_cond_deferred_err(TASK_LINKED1, task_linked_on_dsq(p), "task = %s\n", p->comm);
+		WARN_ON_ONCE(task_linked_on_dsq(p));
 		/*
 		 * When dispatching directly from the BPF scheduler to a local
 		 * DSQ, the task isn't associated with any DSQ but
@@ -1871,7 +705,7 @@ static void dispatch_dequeue(struct scx_rq *scx_rq, struct task_struct *p)
 	}
 
 	if (!is_local)
-		raw_spin_lock_irqsave(&dsq->lock, flags);
+		raw_spin_lock(&dsq->lock);
 
 	/*
 	 * Now that we hold @dsq->lock, @p->holding_cpu and @p->scx->dsq_node
@@ -1879,7 +713,7 @@ static void dispatch_dequeue(struct scx_rq *scx_rq, struct task_struct *p)
 	*/
 	if (p->scx->holding_cpu < 0) {
 		/* @p must still be on @dsq, dequeue */
-		scx_cond_deferred_err(TASK_UNLINKED, !task_linked_on_dsq(p), "task = %s\n", p->comm);
+		WARN_ON_ONCE(!task_linked_on_dsq(p));
 		task_unlink_from_dsq(p, dsq);
 		dsq->nr--;
 	} else {
@@ -1889,15 +723,79 @@ static void dispatch_dequeue(struct scx_rq *scx_rq, struct task_struct *p)
 		 * holding_cpu which tells dispatch_to_local_dsq() that it lost
 		 * the race.
 		 */
-		scx_cond_deferred_err(TASK_LINKED2, task_linked_on_dsq(p), "task = %s\n", p->comm);
+		WARN_ON_ONCE(task_linked_on_dsq(p));
 		p->scx->holding_cpu = -1;
 	}
 	p->scx->dsq = NULL;
 
 	if (!is_local)
-		raw_spin_unlock_irqrestore(&dsq->lock, flags);
+		raw_spin_unlock(&dsq->lock);
 }
 
+static struct scx_dispatch_q *find_non_local_dsq(u64 dsq_id)
+{
+	lockdep_assert(rcu_read_lock_any_held());
+
+	return &scx_dsq_global;
+}
+
+static struct scx_dispatch_q *find_dsq_for_dispatch(struct rq *rq, u64 dsq_id,
+						    struct task_struct *p)
+{
+	struct scx_dispatch_q *dsq;
+
+	if (dsq_id == SCX_DSQ_LOCAL)
+		return &rq->scx->local_dsq;
+
+	dsq = find_non_local_dsq(dsq_id);
+	if (unlikely(!dsq)) {
+		scx_ops_error("non-existent DSQ 0x%llx for %s[%d]",
+			      dsq_id, p->comm, p->pid);
+		return &scx_dsq_global;
+	}
+
+	return dsq;
+}
+
+static void direct_dispatch(struct task_struct *ddsp_task, struct task_struct *p,
+			    u64 dsq_id, u64 enq_flags)
+{
+	struct scx_dispatch_q *dsq;
+
+	/* @p must match the task which is being enqueued */
+	if (unlikely(p != ddsp_task)) {
+		if (IS_ERR(ddsp_task))
+			scx_ops_error("%s[%d] already direct-dispatched",
+				      p->comm, p->pid);
+		else
+			scx_ops_error("enqueueing %s[%d] but trying to direct-dispatch %s[%d]",
+				      ddsp_task->comm, ddsp_task->pid,
+				      p->comm, p->pid);
+		return;
+	}
+
+	/*
+	 * %SCX_DSQ_LOCAL_ON is not supported during direct dispatch because
+	 * dispatching to the local DSQ of a different CPU requires unlocking
+	 * the current rq which isn't allowed in the enqueue path. Use
+	 * ops.select_cpu() to be on the target CPU and then %SCX_DSQ_LOCAL.
+	 */
+	if (unlikely((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON)) {
+		scx_ops_error("SCX_DSQ_LOCAL_ON can't be used for direct-dispatch");
+		return;
+	}
+
+	touch_core_sched_dispatch(task_rq(p), p);
+
+	dsq = find_dsq_for_dispatch(task_rq(p), dsq_id, p);
+	dispatch_enqueue(dsq, p, enq_flags | SCX_ENQ_CLEAR_OPSS);
+
+	/*
+	 * Mark that dispatch already happened by spoiling direct_dispatch_task
+	 * with a non-NULL value which can never match a valid task pointer.
+	 */
+	__this_cpu_write(direct_dispatch_task, ERR_PTR(-ESRCH));
+}
 
 static bool test_rq_online(struct rq *rq)
 {
@@ -1908,47 +806,23 @@ static bool test_rq_online(struct rq *rq)
 #endif
 }
 
-static void refill_task_slice(struct task_struct *p)
-{
-	if (is_isolate_task(p))
-		p->scx->slice = SCX_SLICE_ISO;
-    else if (is_pipeline_task(p))
-        p->scx->slice = SCX_SLICE_ISO / 2;
-	else
-		p->scx->slice = SCX_SLICE_DFL;
-}
-
 static void do_enqueue_task(struct rq *rq, struct task_struct *p, u64 enq_flags,
 			    int sticky_cpu)
 {
-	s32 cpu = -1;
-	struct scx_dispatch_q* d;
+	struct task_struct **ddsp_taskp;
+	u64 qseq;
 
-	scx_cond_deferred_err(TASK_UNQUED, !test_bit(ffs(SCX_TASK_QUEUED),
-				(unsigned long*)&p->scx->flags),
-				"task = %s\n", p->comm);
+	WARN_ON_ONCE(!(p->scx->flags & SCX_TASK_QUEUED));
 
-	if (is_pcp_rt(p)) {
-		/* Enqueue percpu rt task to local directly. */
-		/* Or cause a bug when disable dispatch. */
-		if (cpumask_test_cpu(cpu_of(rq), p->cpus_ptr)) {
-			enq_flags |= SCX_ENQ_LOCAL;
-			scx_info_trace("<pcprt>:find a pcp rt task:%s\n", p->comm);
-		}
-	}
-
-	trace_android_vh_scx_select_cpu_dfl(p, &cpu);
-	if (cpu >= 0) {
-		set_bit(ffs(SCX_TASK_ENQ_LOCAL), (unsigned long*)&p->scx->flags);
-	}
-
-	if (test_bit(ffs(SCX_TASK_ENQ_LOCAL), (unsigned long*)&p->scx->flags)) {
+	if (p->scx->flags & SCX_TASK_ENQ_LOCAL) {
 		enq_flags |= SCX_ENQ_LOCAL;
-		clear_bit(ffs(SCX_TASK_ENQ_LOCAL), (unsigned long*)&p->scx->flags);
+		p->scx->flags &= ~SCX_TASK_ENQ_LOCAL;
 	}
+
 	/* rq migration */
 	if (sticky_cpu == cpu_of(rq))
 		goto local_norefill;
+
 	/*
 	 * If !rq->online, we already told the BPF scheduler that the CPU is
 	 * offline. We're just trying to on/offline the CPU. Don't bother the
@@ -1957,35 +831,59 @@ static void do_enqueue_task(struct rq *rq, struct task_struct *p, u64 enq_flags,
 	if (unlikely(!test_rq_online(rq)))
 		goto local;
 
-	/* see %SCX_OPS_ENQ_LAST */
-	if (enq_flags & SCX_ENQ_LAST)
+	/* see %SCX_OPS_ENQ_EXITING */
+	if (!static_branch_unlikely(&scx_ops_enq_exiting) &&
+	    unlikely(p->flags & PF_EXITING))
 		goto local;
 
-	if (enq_flags & SCX_ENQ_LOCAL)
+	/* see %SCX_OPS_ENQ_LAST */
+	if (!static_branch_unlikely(&scx_ops_enq_last) &&
+	    (enq_flags & SCX_ENQ_LAST))
 		goto local;
-	else
-		goto global;
+
+	if (!SCX_HAS_OP(enqueue)) {
+		if (enq_flags & SCX_ENQ_LOCAL)
+			goto local;
+		else
+			goto global;
+	}
+
+	/* DSQ bypass didn't trigger, enqueue on the BPF scheduler */
+	qseq = rq->scx->ops_qseq++ << SCX_OPSS_QSEQ_SHIFT;
+
+	WARN_ON_ONCE(atomic64_read(&p->scx->ops_state) != SCX_OPSS_NONE);
+	atomic64_set(&p->scx->ops_state, SCX_OPSS_QUEUEING | qseq);
+
+	ddsp_taskp = this_cpu_ptr(&direct_dispatch_task);
+	WARN_ON_ONCE(*ddsp_taskp);
+	*ddsp_taskp = p;
+
+	SCX_CALL_OP_TASK(SCX_KF_ENQUEUE, enqueue, p, enq_flags);
+
+	/*
+	 * If not directly dispatched, QUEUEING isn't clear yet and dispatch or
+	 * dequeue may be waiting. The store_release matches their load_acquire.
+	 */
+	if (*ddsp_taskp == p)
+		atomic64_set_release(&p->scx->ops_state, SCX_OPSS_QUEUED | qseq);
+	*ddsp_taskp = NULL;
+	return;
+
 local:
 	/*
 	 * For task-ordering, slice refill must be treated as implying the end
 	 * of the current slice. Otherwise, the longer @p stays on the CPU, the
 	 * higher priority it becomes from scx_prio_less()'s POV.
 	 */
-	refill_task_slice(p);
+	touch_core_sched(rq, p);
+	p->scx->slice = SCX_SLICE_DFL;
 local_norefill:
 	dispatch_enqueue(&rq->scx->local_dsq, p, enq_flags);
-	slim_stats_record(PCP_ENQL_CNT, 0, 0, cpu_of(rq));
 	return;
 
 global:
-	d = find_dsq_from_task(p);
-	if (d) {
-		refill_task_slice(p);
-		dispatch_enqueue(d, p, enq_flags);
-		return;
-	}
-	slim_stats_record(GLOBAL_STAT, 0, 0, 0);
-	refill_task_slice(p);
+	touch_core_sched(rq, p);	/* see the comment in local: */
+	p->scx->slice = SCX_SLICE_DFL;
 	dispatch_enqueue(&scx_dsq_global, p, enq_flags);
 }
 
@@ -1997,9 +895,9 @@ static bool watchdog_task_watched(const struct task_struct *p)
 static void watchdog_watch_task(struct rq *rq, struct task_struct *p)
 {
 	lockdep_assert_rq_held(rq);
-	if (test_bit(ffs(SCX_TASK_WATCHDOG_RESET), (unsigned long*)&p->scx->flags))
+	if (p->scx->flags & SCX_TASK_WATCHDOG_RESET)
 		p->scx->runnable_at = jiffies;
-	clear_bit(ffs(SCX_TASK_WATCHDOG_RESET), (unsigned long*)&p->scx->flags);
+	p->scx->flags &= ~SCX_TASK_WATCHDOG_RESET;
 	list_add_tail(&p->scx->watchdog_node, &rq->scx->watchdog_list);
 }
 
@@ -2007,7 +905,7 @@ static void watchdog_unwatch_task(struct task_struct *p, bool reset_timeout)
 {
 	list_del_init(&p->scx->watchdog_node);
 	if (reset_timeout)
-		set_bit(ffs(SCX_TASK_WATCHDOG_RESET), (unsigned long*)&p->scx->flags);
+		p->scx->flags |= SCX_TASK_WATCHDOG_RESET;
 }
 
 static void enqueue_task_scx(struct rq *rq, struct task_struct *p, int enq_flags)
@@ -2028,16 +926,21 @@ static void enqueue_task_scx(struct rq *rq, struct task_struct *p, int enq_flags
 	if (unlikely(enq_flags & ENQUEUE_RESTORE) && task_current(rq, p))
 		sticky_cpu = cpu_of(rq);
 
-	if (test_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags)) {
-		scx_cond_deferred_err(TASK_UNWATCHED,
-			!watchdog_task_watched(p), "task = %s\n", p->comm);
+	if (p->scx->flags & SCX_TASK_QUEUED) {
+		WARN_ON_ONCE(!watchdog_task_watched(p));
 		return;
 	}
 
 	watchdog_watch_task(rq, p);
-	set_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags);
+	p->scx->flags |= SCX_TASK_QUEUED;
 	rq->scx->nr_running++;
 	add_nr_running(rq, 1);
+
+	if (SCX_HAS_OP(runnable))
+		SCX_CALL_OP_TASK(SCX_KF_REST, runnable, p, enq_flags);
+
+	if (enq_flags & SCX_ENQ_WAKEUP)
+		touch_core_sched(rq, p);
 
 	do_enqueue_task(rq, p, enq_flags, sticky_cpu);
 }
@@ -2059,9 +962,11 @@ static void ops_dequeue(struct task_struct *p, u64 deq_flags)
 		 * QUEUEING is started and finished while holding @p's rq lock.
 		 * As we're holding the rq lock now, we shouldn't see QUEUEING.
 		 */
-		scx_deferred_err(DEQ_DEQING, "<error> : unreachable path in ops_dequeue\n");
-		break;
+		BUG();
 	case SCX_OPSS_QUEUED:
+		if (SCX_HAS_OP(dequeue))
+			SCX_CALL_OP_TASK(SCX_KF_REST, dequeue, p, deq_flags);
+
 		if (atomic64_try_cmpxchg(&p->scx->ops_state, &opss,
 					 SCX_OPSS_NONE))
 			break;
@@ -2081,8 +986,7 @@ static void ops_dequeue(struct task_struct *p, u64 deq_flags)
 		 * Explicitly wait on %SCX_OPSS_DISPATCHING instead of @opss.
 		 */
 		wait_ops_state(p, SCX_OPSS_DISPATCHING);
-		scx_cond_deferred_err(SCX_OPN,
-			atomic64_read(&p->scx->ops_state) != SCX_OPSS_NONE, "task = %s\n", p->comm);
+		BUG_ON(atomic64_read(&p->scx->ops_state) != SCX_OPSS_NONE);
 		break;
 	}
 }
@@ -2091,25 +995,46 @@ static void dequeue_task_scx(struct rq *rq, struct task_struct *p, int deq_flags
 {
 	struct scx_rq *scx_rq = rq->scx;
 
-	if (!test_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags)) {
-		scx_cond_deferred_err(TASK_WATCHED, watchdog_task_watched(p), "task = %s\n", p->comm);
+	if (!(p->scx->flags & SCX_TASK_QUEUED)) {
+		WARN_ON_ONCE(watchdog_task_watched(p));
 		return;
 	}
 
 	ops_dequeue(p, deq_flags);
 
-	if(task_current(rq, p))
-		trace_android_vh_hmbird_update_load(p, rq, PUT_PREV_TASK, rq->clock);
+	/*
+	 * A currently running task which is going off @rq first gets dequeued
+	 * and then stops running. As we want running <-> stopping transitions
+	 * to be contained within runnable <-> quiescent transitions, trigger
+	 * ->stopping() early here instead of in put_prev_task_scx().
+	 *
+	 * @p may go through multiple stopping <-> running transitions between
+	 * here and put_prev_task_scx() if task attribute changes occur while
+	 * balance_scx() leaves @rq unlocked. However, they don't contain any
+	 * information meaningful to the BPF scheduler and can be suppressed by
+	 * skipping the callbacks if the task is !QUEUED.
+	 */
+	if (SCX_HAS_OP(stopping) && task_current(rq, p)) {
+		update_curr_scx(rq);
+		SCX_CALL_OP_TASK(SCX_KF_REST, stopping, p, false);
+	}
+
+	//if(task_current(rq, p))
+	//	scx_update_task_ravg(p, rq, PUT_PREV_TASK, rq->clock);
+
+	if (SCX_HAS_OP(quiescent))
+		SCX_CALL_OP_TASK(SCX_KF_REST, quiescent, p, deq_flags);
 
 	if (deq_flags & SCX_DEQ_SLEEP)
-		set_bit(ffs(SCX_TASK_DEQD_FOR_SLEEP), (unsigned long*)&p->scx->flags);
+		p->scx->flags |= SCX_TASK_DEQD_FOR_SLEEP;
 	else
-		clear_bit(ffs(SCX_TASK_DEQD_FOR_SLEEP), (unsigned long*)&p->scx->flags);
+		p->scx->flags &= ~SCX_TASK_DEQD_FOR_SLEEP;
 
-	clear_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags);
-	scx_cond_deferred_err(RQ_NO_RUNNING, !scx_rq->nr_running, "task = %s\n", p->comm);
+	p->scx->flags &= ~SCX_TASK_QUEUED;
+	BUG_ON(!scx_rq->nr_running);
 	scx_rq->nr_running--;
 	sub_nr_running(rq, 1);
+
 	dispatch_dequeue(scx_rq, p);
 }
 
@@ -2117,12 +1042,20 @@ static void yield_task_scx(struct rq *rq)
 {
 	struct task_struct *p = rq->curr;
 
-	p->scx->slice = 0;
+	if (SCX_HAS_OP(yield))
+		SCX_CALL_OP_2TASKS_RET(SCX_KF_REST, yield, p, NULL);
+	else
+		p->scx->slice = 0;
 }
 
 static bool yield_to_task_scx(struct rq *rq, struct task_struct *to)
 {
-	return false;
+	struct task_struct *from = rq->curr;
+
+	if (SCX_HAS_OP(yield))
+		return SCX_CALL_OP_2TASKS_RET(SCX_KF_REST, yield, from, to);
+	else
+		return false;
 }
 
 #ifdef CONFIG_SMP
@@ -2174,6 +1107,8 @@ static bool move_task_to_local_dsq(struct rq *rq, struct task_struct *p,
 	/* @p->rq couldn't have changed if we're still the holding cpu */
 	task_rq = task_rq(p);
 	lockdep_assert_rq_held(task_rq);
+
+	WARN_ON_ONCE(!cpumask_test_cpu(cpu_of(rq), p->cpus_ptr));
 	deactivate_task(task_rq, p, 0);
 	set_task_cpu(p, cpu_of(rq));
 	p->scx->sticky_cpu = cpu_of(rq);
@@ -2183,7 +1118,7 @@ static bool move_task_to_local_dsq(struct rq *rq, struct task_struct *p,
 	 * truncate the upper 32 bit. As we own @rq, we can pass them through
 	 * @rq->scx->extra_enq_flags instead.
 	 */
-	scx_cond_deferred_err(EXTRA_FLAGS, rq->scx->extra_enq_flags, "task = %s\n", p->comm);
+	WARN_ON_ONCE(rq->scx->extra_enq_flags);
 	rq->scx->extra_enq_flags = enq_flags;
 	activate_task(rq, p, 0);
 	rq->scx->extra_enq_flags = 0;
@@ -2191,91 +1126,74 @@ static bool move_task_to_local_dsq(struct rq *rq, struct task_struct *p,
 	return true;
 }
 
+/**
+ * dispatch_to_local_dsq_lock - Ensure source and desitnation rq's are locked
+ * @rq: current rq which is locked
+ * @rf: rq_flags to use when unlocking @rq
+ * @src_rq: rq to move task from
+ * @dst_rq: rq to move task to
+ *
+ * We're holding @rq lock and trying to dispatch a task from @src_rq to
+ * @dst_rq's local DSQ and thus need to lock both @src_rq and @dst_rq. Whether
+ * @rq stays locked isn't important as long as the state is restored after
+ * dispatch_to_local_dsq_unlock().
+ */
+static void dispatch_to_local_dsq_lock(struct rq *rq, struct rq_flags *rf,
+				       struct rq *src_rq, struct rq *dst_rq)
+{
+	rq_unpin_lock(rq, rf);
+
+	if (src_rq == dst_rq) {
+		raw_spin_rq_unlock(rq);
+		raw_spin_rq_lock(dst_rq);
+	} else if (rq == src_rq) {
+		double_lock_balance(rq, dst_rq);
+		rq_repin_lock(rq, rf);
+	} else if (rq == dst_rq) {
+		double_lock_balance(rq, src_rq);
+		rq_repin_lock(rq, rf);
+	} else {
+		raw_spin_rq_unlock(rq);
+		double_rq_lock(src_rq, dst_rq);
+	}
+}
+
+/**
+ * dispatch_to_local_dsq_unlock - Undo dispatch_to_local_dsq_lock()
+ * @rq: current rq which is locked
+ * @rf: rq_flags to use when unlocking @rq
+ * @src_rq: rq to move task from
+ * @dst_rq: rq to move task to
+ *
+ * Unlock @src_rq and @dst_rq and ensure that @rq is locked on return.
+ */
+static void dispatch_to_local_dsq_unlock(struct rq *rq, struct rq_flags *rf,
+					 struct rq *src_rq, struct rq *dst_rq)
+{
+	if (src_rq == dst_rq) {
+		raw_spin_rq_unlock(dst_rq);
+		raw_spin_rq_lock(rq);
+		rq_repin_lock(rq, rf);
+	} else if (rq == src_rq) {
+		double_unlock_balance(rq, dst_rq);
+	} else if (rq == dst_rq) {
+		double_unlock_balance(rq, src_rq);
+	} else {
+		double_rq_unlock(src_rq, dst_rq);
+		raw_spin_rq_lock(rq);
+		rq_repin_lock(rq, rf);
+	}
+}
 #endif	/* CONFIG_SMP */
 
-static int task_fits_cpu_scx(struct task_struct *p, int cpu)
+
+static bool task_can_run_on_rq(struct task_struct *p, struct rq *rq)
 {
-	int fitable = 1;
-
-	trace_android_vh_task_fits_cpu_scx(p, cpu, &fitable);
-
-	return fitable;
+	return likely(test_rq_online(rq)) && !is_migration_disabled(p) &&
+		cpumask_test_cpu(cpu_of(rq), p->cpus_ptr);
 }
 
-static int check_misfit_task_on_little(struct task_struct *p, struct rq *rq, struct scx_dispatch_q *dsq)
-{
-	bool dsq_misfit;
-	int cpu = cpu_of(rq);
-	u64 task_util = 0;
-	struct cluster_ctx ctx;
-	int dsq_int = dsq_id_to_internal(dsq);
-
-	if (!cpumask_test_cpu(cpu, iso_masks.little))
-		return false;
-
-	gen_cluster_ctx(&ctx, BIG);
-	dsq_misfit = (dsq_int >= SCHED_PROP_DEADLINE_LEVEL1 &&
-				dsq_int <= SCHED_PROP_DEADLINE_LEVEL3);
-#ifdef CLUSTER_SEPARATE
-	/* In rescue mode, little will consume big cluster's dsq.*/
-	dsq_misfit |= (dsq_int >= ctx.lower && dsq_int < ctx.upper);
-#endif
-	if (!dsq_misfit)
-		return false;
-
-	trace_android_vh_get_util(-1, p, &task_util);
-	if (task_util <= misfit_ds)
-		return false;
-
-	scx_info_trace("<filter>:task %s can't run on cpu%d, util = %llu\n",
-							p->comm, cpu, task_util);
-	return true;
-}
-
-static bool task_can_run_on_rq(struct task_struct *p, struct rq *rq, struct scx_dispatch_q *dsq)
-{
-	if (!task_fits_cpu_scx(p, cpu_of(rq)))
-		return false;
-
-	if (check_misfit_task_on_little(p, rq, dsq))
-		return false;
-
-	return likely(test_rq_online(rq));
-}
-
-static int skip_num[MAX_GLOBAL_DSQS];
-
-static void set_skip_num(struct scx_dispatch_q *dsq, int *skipn, bool add)
-{
-	int idx = dsq_id_to_internal(dsq);
-	int type = get_dsq_type(dsq);
-
-	if (type != GLOBAL_DSQ)
-		return;
-
-	if (add)
-		skipn[idx]++;
-	else
-		skipn[idx] = 0;
-}
-
-static bool skip_too_much(struct scx_dispatch_q *dsq)
-{
-	int idx = dsq_id_to_internal(dsq);
-	int type = get_dsq_type(dsq);
-
-	if (type != GLOBAL_DSQ)
-		return false;
-
-	if (skip_num[idx] > 3) {
-		skip_num[idx] = 0;
-		return true;
-	}
-
-	return false;
-}
-
-bool consume_dispatch_q(struct rq *rq, struct rq_flags *rf,
+static bool consume_dispatch_q(struct rq *rq, struct rq_flags *rf,
 			       struct scx_dispatch_q *dsq)
 {
 	struct scx_rq *scx_rq = rq->scx;
@@ -2283,46 +1201,20 @@ bool consume_dispatch_q(struct rq *rq, struct rq_flags *rf,
 	struct task_struct *p;
 	struct rb_node *rb_node;
 	struct rq *task_rq;
-	unsigned long flags;
 	bool moved = false;
-	struct task_struct *may_fit = NULL;
-	int skip = 0;
-
 retry:
 	if (list_empty(&dsq->fifo) && !rb_first_cached(&dsq->priq))
 		return false;
 
-	raw_spin_lock_irqsave(&dsq->lock, flags);
+	raw_spin_lock(&dsq->lock);
 
 	list_for_each_entry(entity, &dsq->fifo, dsq_node.fifo) {
 		p = entity->task;
 		task_rq = task_rq(p);
-		if (!task_can_run_on_rq(p, rq, dsq))
-			continue;
-		if (rq == task_rq) {
-			set_skip_num(dsq, skip_num, (bool)may_fit);
+		if (rq == task_rq)
 			goto this_rq;
-		}
-		if (skip_too_much(dsq))
+		if (task_can_run_on_rq(p, rq))
 			goto remote_rq;
-		if (!may_fit)
-			may_fit = p;
-		if (++skip <= 3)
-			continue;
-		/*
-		 * If the recent 3 tasks not fit, use the first one.
-		 * and clear the skip, because the first one is consumed.
-		 */
-		set_skip_num(dsq, skip_num, false);
-		p = may_fit;
-		task_rq = task_rq(p);
-		goto remote_rq;
-	}
-	/* No more task, use the first may fit task.*/
-	if (may_fit) {
-		p = may_fit;
-		task_rq = task_rq(p);
-		goto remote_rq;
 	}
 
 	for (rb_node = rb_first_cached(&dsq->priq); rb_node;
@@ -2330,34 +1222,28 @@ retry:
 		entity = container_of(rb_node, struct sched_ext_entity, dsq_node.priq);
 		p = entity->task;
 		task_rq = task_rq(p);
-		if (!task_can_run_on_rq(p, rq, dsq))
-			continue;
 		if (rq == task_rq)
 			goto this_rq;
-		goto remote_rq;
+		if (task_can_run_on_rq(p, rq))
+			goto remote_rq;
 	}
 
-	raw_spin_unlock_irqrestore(&dsq->lock, flags);
+	raw_spin_unlock(&dsq->lock);
 	return false;
 
 this_rq:
 	/* @dsq is locked and @p is on this rq */
-	scx_cond_deferred_err(HOLDING_CPU1, p->scx->holding_cpu >= 0, "task = %s\n", p->comm);
+	WARN_ON_ONCE(p->scx->holding_cpu >= 0);
 	task_unlink_from_dsq(p, dsq);
 	list_add_tail(&p->scx->dsq_node.fifo, &scx_rq->local_dsq.fifo);
 	dsq->nr--;
 	scx_rq->local_dsq.nr++;
 	p->scx->dsq = &scx_rq->local_dsq;
-	raw_spin_unlock_irqrestore(&dsq->lock, flags);
-	slim_stats_record(TOTAL_DSP_CNT, 0, 0, 0);
+	raw_spin_unlock(&dsq->lock);
 	return true;
 
 remote_rq:
 #ifdef CONFIG_SMP
-	if (cpu_same_cluster_stat(p, rq, task_rq))
-		slim_stats_record(MOVE_RQ_CNT, 0, 0, 0);
-	else
-		slim_stats_record(MOVE_RQ_CNT, 1, 0, 0);
 	/*
 	 * @dsq is locked and @p is on a remote rq. @p is currently protected by
 	 * @dsq->lock. We want to pull @p to @rq but may deadlock if we grab
@@ -2365,11 +1251,11 @@ remote_rq:
 	 * rq lock or fail, do a little dancing from our side. See
 	 * move_task_to_local_dsq().
 	 */
-	scx_cond_deferred_err(HOLDING_CPU2, p->scx->holding_cpu >= 0, "task = %s\n", p->comm);
+	WARN_ON_ONCE(p->scx->holding_cpu >= 0);
 	task_unlink_from_dsq(p, dsq);
 	dsq->nr--;
 	p->scx->holding_cpu = raw_smp_processor_id();
-	raw_spin_unlock_irqrestore(&dsq->lock, flags);
+	raw_spin_unlock(&dsq->lock);
 
 	rq_unpin_lock(rq, rf);
 	double_lock_balance(rq, task_rq);
@@ -2379,24 +1265,244 @@ remote_rq:
 
 	double_unlock_balance(rq, task_rq);
 #endif /* CONFIG_SMP */
-	if (likely(moved)) {
-		slim_stats_record(TOTAL_DSP_CNT, 0, 0, 0);
+	if (likely(moved))
 		return true;
-	}
-	/*
-	 * MUST reset may_fit, we had released dsq->lock for a while.
-	 * the fifo may changed.
-	 */
-	may_fit = NULL;
 	goto retry;
 }
 
+enum dispatch_to_local_dsq_ret {
+	DTL_DISPATCHED,		/* successfully dispatched */
+	DTL_LOST,		/* lost race to dequeue */
+	DTL_NOT_LOCAL,		/* destination is not a local DSQ */
+	DTL_INVALID,		/* invalid local dsq_id */
+};
+
+/**
+ * dispatch_to_local_dsq - Dispatch a task to a local dsq
+ * @rq: current rq which is locked
+ * @rf: rq_flags to use when unlocking @rq
+ * @dsq_id: destination dsq ID
+ * @p: task to dispatch
+ * @enq_flags: %SCX_ENQ_*
+ *
+ * We're holding @rq lock and want to dispatch @p to the local DSQ identified by
+ * @dsq_id. This function performs all the synchronization dancing needed
+ * because local DSQs are protected with rq locks.
+ *
+ * The caller must have exclusive ownership of @p (e.g. through
+ * %SCX_OPSS_DISPATCHING).
+ */
+static enum dispatch_to_local_dsq_ret
+dispatch_to_local_dsq(struct rq *rq, struct rq_flags *rf, u64 dsq_id,
+		      struct task_struct *p, u64 enq_flags)
+{
+	struct rq *src_rq = task_rq(p);
+	struct rq *dst_rq;
+
+	/*
+	 * We're synchronized against dequeue through DISPATCHING. As @p can't
+	 * be dequeued, its task_rq and cpus_allowed are stable too.
+	 */
+	if (dsq_id == SCX_DSQ_LOCAL) {
+		dst_rq = rq;
+	} else if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
+		s32 cpu = dsq_id & SCX_DSQ_LOCAL_CPU_MASK;
+
+		if (!ops_cpu_valid(cpu)) {
+			scx_ops_error("invalid cpu %d in SCX_DSQ_LOCAL_ON verdict for %s[%d]",
+				      cpu, p->comm, p->pid);
+			return DTL_INVALID;
+		}
+		dst_rq = cpu_rq(cpu);
+	} else {
+		return DTL_NOT_LOCAL;
+	}
+
+	/* if dispatching to @rq that @p is already on, no lock dancing needed */
+	if (rq == src_rq && rq == dst_rq) {
+		dispatch_enqueue(&dst_rq->scx->local_dsq, p,
+				 enq_flags | SCX_ENQ_CLEAR_OPSS);
+		return DTL_DISPATCHED;
+	}
+
+#ifdef CONFIG_SMP
+	if (cpumask_test_cpu(cpu_of(dst_rq), p->cpus_ptr)) {
+		struct rq *locked_dst_rq = dst_rq;
+		bool dsp;
+
+		/*
+		 * @p is on a possibly remote @src_rq which we need to lock to
+		 * move the task. If dequeue is in progress, it'd be locking
+		 * @src_rq and waiting on DISPATCHING, so we can't grab @src_rq
+		 * lock while holding DISPATCHING.
+		 *
+		 * As DISPATCHING guarantees that @p is wholly ours, we can
+		 * pretend that we're moving from a DSQ and use the same
+		 * mechanism - mark the task under transfer with holding_cpu,
+		 * release DISPATCHING and then follow the same protocol.
+		 */
+		p->scx->holding_cpu = raw_smp_processor_id();
+
+		/* store_release ensures that dequeue sees the above */
+		atomic64_set_release(&p->scx->ops_state, SCX_OPSS_NONE);
+
+		dispatch_to_local_dsq_lock(rq, rf, src_rq, locked_dst_rq);
+
+		/*
+		 * We don't require the BPF scheduler to avoid dispatching to
+		 * offline CPUs mostly for convenience but also because CPUs can
+		 * go offline between scx_bpf_dispatch() calls and here. If @p
+		 * is destined to an offline CPU, queue it on its current CPU
+		 * instead, which should always be safe. As this is an allowed
+		 * behavior, don't trigger an ops error.
+		 */
+		if (unlikely(!test_rq_online(dst_rq)))
+			dst_rq = src_rq;
+
+		if (src_rq == dst_rq) {
+			/*
+			 * As @p is staying on the same rq, there's no need to
+			 * go through the full deactivate/activate cycle.
+			 * Optimize by abbreviating the operations in
+			 * move_task_to_local_dsq().
+			 */
+			dsp = p->scx->holding_cpu == raw_smp_processor_id();
+			if (likely(dsp)) {
+				p->scx->holding_cpu = -1;
+				dispatch_enqueue(&dst_rq->scx->local_dsq, p,
+						 enq_flags);
+			}
+		} else {
+			dsp = move_task_to_local_dsq(dst_rq, p, enq_flags);
+		}
+
+		/* if the destination CPU is idle, wake it up */
+		if (dsp && p->sched_class > dst_rq->curr->sched_class)
+			resched_curr(dst_rq);
+
+		dispatch_to_local_dsq_unlock(rq, rf, src_rq, locked_dst_rq);
+
+		return dsp ? DTL_DISPATCHED : DTL_LOST;
+	}
+#endif /* CONFIG_SMP */
+
+	scx_ops_error("SCX_DSQ_LOCAL[_ON] verdict target cpu %d not allowed for %s[%d]",
+		      cpu_of(dst_rq), p->comm, p->pid);
+	return DTL_INVALID;
+}
+
+/**
+ * finish_dispatch - Asynchronously finish dispatching a task
+ * @rq: current rq which is locked
+ * @rf: rq_flags to use when unlocking @rq
+ * @p: task to finish dispatching
+ * @qseq_at_dispatch: qseq when @p started getting dispatched
+ * @dsq_id: destination DSQ ID
+ * @enq_flags: %SCX_ENQ_*
+ *
+ * Dispatching to local DSQs may need to wait for queueing to complete or
+ * require rq lock dancing. As we don't wanna do either while inside
+ * ops.dispatch() to avoid locking order inversion, we split dispatching into
+ * two parts. scx_bpf_dispatch() which is called by ops.dispatch() records the
+ * task and its qseq. Once ops.dispatch() returns, this function is called to
+ * finish up.
+ *
+ * There is no guarantee that @p is still valid for dispatching or even that it
+ * was valid in the first place. Make sure that the task is still owned by the
+ * BPF scheduler and claim the ownership before dispatching.
+ */
+static void finish_dispatch(struct rq *rq, struct rq_flags *rf,
+			    struct task_struct *p, u64 qseq_at_dispatch,
+			    u64 dsq_id, u64 enq_flags)
+{
+	struct scx_dispatch_q *dsq;
+	u64 opss;
+
+	touch_core_sched_dispatch(rq, p);
+retry:
+	/*
+	 * No need for _acquire here. @p is accessed only after a successful
+	 * try_cmpxchg to DISPATCHING.
+	 */
+	opss = atomic64_read(&p->scx->ops_state);
+
+	switch (opss & SCX_OPSS_STATE_MASK) {
+	case SCX_OPSS_DISPATCHING:
+	case SCX_OPSS_NONE:
+		/* someone else already got to it */
+		return;
+	case SCX_OPSS_QUEUED:
+		/*
+		 * If qseq doesn't match, @p has gone through at least one
+		 * dispatch/dequeue and re-enqueue cycle between
+		 * scx_bpf_dispatch() and here and we have no claim on it.
+		 */
+		if ((opss & SCX_OPSS_QSEQ_MASK) != qseq_at_dispatch)
+			return;
+
+		/*
+		 * While we know @p is accessible, we don't yet have a claim on
+		 * it - the BPF scheduler is allowed to dispatch tasks
+		 * spuriously and there can be a racing dequeue attempt. Let's
+		 * claim @p by atomically transitioning it from QUEUED to
+		 * DISPATCHING.
+		 */
+		if (likely(atomic64_try_cmpxchg(&p->scx->ops_state, &opss,
+						SCX_OPSS_DISPATCHING)))
+			break;
+		goto retry;
+	case SCX_OPSS_QUEUEING:
+		/*
+		 * do_enqueue_task() is in the process of transferring the task
+		 * to the BPF scheduler while holding @p's rq lock. As we aren't
+		 * holding any kernel or BPF resource that the enqueue path may
+		 * depend upon, it's safe to wait.
+		 */
+		wait_ops_state(p, opss);
+		goto retry;
+	}
+
+	BUG_ON(!(p->scx->flags & SCX_TASK_QUEUED));
+
+	switch (dispatch_to_local_dsq(rq, rf, dsq_id, p, enq_flags)) {
+	case DTL_DISPATCHED:
+		break;
+	case DTL_LOST:
+		break;
+	case DTL_INVALID:
+		dsq_id = SCX_DSQ_GLOBAL;
+		fallthrough;
+	case DTL_NOT_LOCAL:
+		dsq = find_dsq_for_dispatch(cpu_rq(raw_smp_processor_id()),
+					    dsq_id, p);
+		dispatch_enqueue(dsq, p, enq_flags | SCX_ENQ_CLEAR_OPSS);
+		break;
+	}
+}
+
+static void flush_dispatch_buf(struct rq *rq, struct rq_flags *rf)
+{
+	struct scx_dsp_ctx *dspc = this_cpu_ptr(&scx_dsp_ctx);
+	u32 u;
+
+	for (u = 0; u < dspc->buf_cursor; u++) {
+		struct scx_dsp_buf_ent *ent = &this_cpu_ptr(scx_dsp_buf)[u];
+
+		finish_dispatch(rq, rf, ent->task, ent->qseq, ent->dsq_id,
+				ent->enq_flags);
+	}
+
+	dspc->nr_tasks += dspc->buf_cursor;
+	dspc->buf_cursor = 0;
+}
 
 static int balance_one(struct rq *rq, struct task_struct *prev,
 		       struct rq_flags *rf, bool local)
 {
 	struct scx_rq *scx_rq = rq->scx;
+	struct scx_dsp_ctx *dspc = this_cpu_ptr(&scx_dsp_ctx);
 	bool prev_on_scx = prev->sched_class == &ext_sched_class;
+	int nr_loops = SCX_DSP_MAX_LOOPS;
 
 	lockdep_assert_rq_held(rq);
 
@@ -2408,23 +1514,86 @@ static int balance_one(struct rq *rq, struct task_struct *prev,
 		 * core. This callback complements ->cpu_release(), which is
 		 * emitted in scx_notify_pick_next_task().
 		 */
+		if (SCX_HAS_OP(cpu_acquire))
+			SCX_CALL_OP(SCX_KF_UNLOCKED, cpu_acquire, cpu_of(rq),
+				    NULL);
 		rq->scx->cpu_released = false;
 	}
 
-	if (prev_on_scx)
+	if (prev_on_scx) {
+		WARN_ON_ONCE(local && (prev->scx->flags & SCX_TASK_BAL_KEEP));
 		update_curr_scx(rq);
+
+		/*
+		 * If @prev is runnable & has slice left, it has priority and
+		 * fetching more just increases latency for the fetched tasks.
+		 * Tell put_prev_task_scx() to put @prev on local_dsq. If the
+		 * BPF scheduler wants to handle this explicitly, it should
+		 * implement ->cpu_released().
+		 *
+		 * See scx_ops_disable_workfn() for the explanation on the
+		 * disabling() test.
+		 *
+		 * When balancing a remote CPU for core-sched, there won't be a
+		 * following put_prev_task_scx() call and we don't own
+		 * %SCX_TASK_BAL_KEEP. Instead, pick_task_scx() will test the
+		 * same conditions later and pick @rq->curr accordingly.
+		 */
+		if ((prev->scx->flags & SCX_TASK_QUEUED) &&
+		    prev->scx->slice && !scx_ops_disabling()) {
+			if (local)
+				prev->scx->flags |= SCX_TASK_BAL_KEEP;
+			return 1;
+		}
+	}
 
 	/* if there already are tasks to run, nothing to do */
 	if (scx_rq->local_dsq.nr)
 		return 1;
 
-	if (consume_dispatch_q(rq, rf, &scx_dsq_global)) {
-		slim_stats_record(GLOBAL_STAT, 1, 0, 0);
+	if (consume_dispatch_q(rq, rf, &scx_dsq_global))
 		return 1;
-	}
 
-	if (consume_dispatch_global(rq, rf))
-		return 1;
+	if (!SCX_HAS_OP(dispatch))
+		return 0;
+
+	dspc->rq = rq;
+	dspc->rf = rf;
+
+	/*
+	 * The dispatch loop. Because flush_dispatch_buf() may drop the rq lock,
+	 * the local DSQ might still end up empty after a successful
+	 * ops.dispatch(). If the local DSQ is empty even after ops.dispatch()
+	 * produced some tasks, retry. The BPF scheduler may depend on this
+	 * looping behavior to simplify its implementation.
+	 */
+	do {
+		dspc->nr_tasks = 0;
+
+		SCX_CALL_OP(SCX_KF_DISPATCH, dispatch, cpu_of(rq),
+			    prev_on_scx ? prev : NULL);
+
+		flush_dispatch_buf(rq, rf);
+
+		if (scx_rq->local_dsq.nr)
+			return 1;
+		if (consume_dispatch_q(rq, rf, &scx_dsq_global))
+			return 1;
+
+		/*
+		 * ops.dispatch() can trap us in this loop by repeatedly
+		 * dispatching ineligible tasks. Break out once in a while to
+		 * allow the watchdog to run. As IRQ can't be enabled in
+		 * balance(), we want to complete this scheduling cycle and then
+		 * start a new one. IOW, we want to call resched_curr() on the
+		 * next, most likely idle, task, not the current one. Use
+		 * scx_bpf_kick_cpu() for deferred kicking.
+		 */
+		if (unlikely(!--nr_loops)) {
+			scx_bpf_kick_cpu(cpu_of(rq), 0);
+			break;
+		}
+	} while (dspc->nr_tasks);
 
 	return 0;
 }
@@ -2432,39 +1601,47 @@ static int balance_one(struct rq *rq, struct task_struct *prev,
 static int balance_scx(struct rq *rq, struct task_struct *prev,
 		       struct rq_flags *rf)
 {
-	return balance_one(rq, prev, rf, true);
-}
+	int ret;
 
-/*
- * output task util to systrace, only for debug mode.
- * we can not output to muny logs to systrace buffer even in debug mode
- * only output debug-info while it exceed misfit_ds.
- */
-static void systrace_output_cpu_ds(struct rq *rq, struct task_struct *p)
-{
-	static DEFINE_PER_CPU(int, is_last_exceed);
-	int cpu = cpu_of(rq);
-	u64 util = 0;
+	ret = balance_one(rq, prev, rf, true);
+#ifdef CONFIG_SCHED_SMT
+	/*
+	 * When core-sched is enabled, this ops.balance() call will be followed
+	 * by put_prev_scx() and pick_task_scx() on this CPU and pick_task_scx()
+	 * on the SMT siblings. Balance the siblings too.
+	 */
+	if (sched_core_enabled(rq)) {
+		const struct cpumask *smt_mask = cpu_smt_mask(cpu_of(rq));
+		int scpu;
 
-	if (likely(!debug_enabled()))
-		return;
+		for_each_cpu_andnot(scpu, smt_mask, cpumask_of(cpu_of(rq))) {
+			struct rq *srq = cpu_rq(scpu);
+			struct rq_flags srf;
+			struct task_struct *sprev = srq->curr;
 
-	trace_android_vh_get_util(-1, p, &util);
-	util = uclamp_rq_util_with(rq, util, p);
+			/*
+			 * While core-scheduling, rq lock is shared among
+			 * siblings but the debug annotations and rq clock
+			 * aren't. Do pinning dance to transfer the ownership.
+			 */
+			WARN_ON_ONCE(__rq_lockp(rq) != __rq_lockp(srq));
+			rq_unpin_lock(rq, rf);
+			rq_pin_lock(srq, &srf);
 
-	if (util >= misfit_ds) {
-		scx_internal_systrace("C|9999|cpu_%d_ds|%llu\n", cpu, util);
-		per_cpu(is_last_exceed, cpu) = true;
+			update_rq_clock(srq);
+			balance_one(srq, sprev, &srf, false);
+
+			rq_unpin_lock(srq, &srf);
+			rq_repin_lock(rq, rf);
+		}
 	}
-	else if (per_cpu(is_last_exceed, cpu) && (util < misfit_ds)) {
-		scx_internal_systrace("C|9999|cpu_%d_ds|%d\n", cpu, 0);
-		per_cpu(is_last_exceed, cpu) = false;
-	}
+#endif
+	return ret;
 }
 
 static void set_next_task_scx(struct rq *rq, struct task_struct *p, bool first)
 {
-	if (test_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags)) {
+	if (p->scx->flags & SCX_TASK_QUEUED) {
 		/*
 		 * Core-sched might decide to execute @p before it is
 		 * dispatched. Call ops_dequeue() to notify the BPF scheduler.
@@ -2475,12 +1652,15 @@ static void set_next_task_scx(struct rq *rq, struct task_struct *p, bool first)
 
 	p->se.exec_start = rq_clock_task(rq);
 
-	if(test_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags))
-		trace_android_vh_hmbird_update_load(p, rq, PICK_NEXT_TASK, rq->clock);
+	/* see dequeue_task_scx() on why we skip when !QUEUED */
+	if (SCX_HAS_OP(running) && (p->scx->flags & SCX_TASK_QUEUED))
+		SCX_CALL_OP_TASK(SCX_KF_REST, running, p);
+
+	//if(p->scx->flags & SCX_TASK_QUEUED)
+	//	scx_update_task_ravg(p, rq, PICK_NEXT_TASK, rq->clock);
 
 	watchdog_unwatch_task(p, true);
-	slim_trace_show_cpu_consume_dsq_idx(smp_processor_id(), p->scx->gdsq_idx);
-	systrace_output_cpu_ds(rq, p);
+
 	/*
 	 * @p is getting newly scheduled or got kicked after someone updated its
 	 * slice. Refresh whether tick can be stopped. See can_stop_tick_scx().
@@ -2498,20 +1678,69 @@ static void set_next_task_scx(struct rq *rq, struct task_struct *p, bool first)
 
 static void put_prev_task_scx(struct rq *rq, struct task_struct *p)
 {
+#ifndef CONFIG_SMP
+	/*
+	 * UP workaround.
+	 *
+	 * Because SCX may transfer tasks across CPUs during dispatch, dispatch
+	 * is performed from its balance operation which isn't called in UP.
+	 * Let's work around by calling it from the operations which come right
+	 * after.
+	 *
+	 * 1. If the prev task is on SCX, pick_next_task() calls
+	 *    .put_prev_task() right after. As .put_prev_task() is also called
+	 *    from other places, we need to distinguish the calls which can be
+	 *    done by looking at the previous task's state - if still queued or
+	 *    dequeued with %SCX_DEQ_SLEEP, the caller must be pick_next_task().
+	 *    This case is handled here.
+	 *
+	 * 2. If the prev task is not on SCX, the first following call into SCX
+	 *    will be .pick_next_task(), which is covered by calling
+	 *    balance_scx() from pick_next_task_scx().
+	 *
+	 * Note that we can't merge the first case into the second as
+	 * balance_scx() must be called before the previous SCX task goes
+	 * through put_prev_task_scx().
+	 *
+	 * As UP doesn't transfer tasks around, balance_scx() doesn't need @rf.
+	 * Pass in %NULL.
+	 */
+	if (p->scx->flags & (SCX_TASK_QUEUED | SCX_TASK_DEQD_FOR_SLEEP))
+		balance_scx(rq, p, NULL);
+#endif
+
 	update_curr_scx(rq);
 
-	update_dispatch_dsq_info(rq, p);
+	/* see dequeue_task_scx() on why we skip when !QUEUED */
+	if (SCX_HAS_OP(stopping) && (p->scx->flags & SCX_TASK_QUEUED))
+		SCX_CALL_OP_TASK(SCX_KF_REST, stopping, p, true);
 
-	if(test_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags))
-		trace_android_vh_hmbird_update_load(p, rq, PUT_PREV_TASK, rq->clock);
+	//if(p->scx->flags & SCX_TASK_QUEUED)
+	//	scx_update_task_ravg(p, rq, PUT_PREV_TASK, rq->clock);
 
-	slim_trace_show_cpu_consume_dsq_idx(smp_processor_id(), 0);
 
-	if (test_bit(ffs(SCX_TASK_QUEUED), (unsigned long*)&p->scx->flags)) {
+	/*
+	 * If we're being called from put_prev_task_balance(), balance_scx() may
+	 * have decided that @p should keep running.
+	 */
+	if (p->scx->flags & SCX_TASK_BAL_KEEP) {
+		p->scx->flags &= ~SCX_TASK_BAL_KEEP;
+		watchdog_watch_task(rq, p);
+		dispatch_enqueue(&rq->scx->local_dsq, p, SCX_ENQ_HEAD);
+		return;
+	}
+
+	if (p->scx->flags & SCX_TASK_QUEUED) {
 		watchdog_watch_task(rq, p);
 
-		if (is_pipeline_task(p)) {
-			do_enqueue_task(rq, p, SCX_ENQ_LOCAL, -1);
+		/*
+		 * If @p has slice left and balance_scx() didn't tag it for
+		 * keeping, @p is getting preempted by a higher priority
+		 * scheduler class or core-sched forcing a different task. Leave
+		 * it at the head of the local DSQ.
+		 */
+		if (p->scx->slice && !scx_ops_disabling()) {
+			dispatch_enqueue(&rq->scx->local_dsq, p, SCX_ENQ_HEAD);
 			return;
 		}
 
@@ -2524,9 +1753,9 @@ static void put_prev_task_scx(struct rq *rq, struct task_struct *p)
 		 * can find the task unless it wants to trigger a separate
 		 * follow-up scheduling event.
 		 */
-		if (list_empty(&rq->scx->local_dsq.fifo)) {
+		if (list_empty(&rq->scx->local_dsq.fifo))
 			do_enqueue_task(rq, p, SCX_ENQ_LAST | SCX_ENQ_LOCAL, -1);
-		} else
+		else
 			do_enqueue_task(rq, p, 0, -1);
 	}
 }
@@ -2546,12 +1775,19 @@ static struct task_struct *first_local_task(struct rq *rq)
 		entity = container_of(rb_node, struct sched_ext_entity, dsq_node.priq);
 		return entity->task;
 	}
+
 	return NULL;
 }
 
 static struct task_struct *pick_next_task_scx(struct rq *rq)
 {
 	struct task_struct *p;
+
+#ifndef CONFIG_SMP
+	/* UP workaround - see the comment at the head of put_prev_task_scx() */
+	if (unlikely(rq->curr->sched_class != &ext_sched_class))
+		balance_scx(rq, rq->curr, NULL);
+#endif
 
 	p = first_local_task(rq);
 	if (!p)
@@ -2563,11 +1799,104 @@ static struct task_struct *pick_next_task_scx(struct rq *rq)
 					p->comm, p->pid);
 			scx_warned_zero_slice = true;
 		}
-		refill_task_slice(p);
+		p->scx->slice = SCX_SLICE_DFL;
 	}
+
 	set_next_task_scx(rq, p, true);
 
 	return p;
+}
+
+#ifdef CONFIG_SCHED_CORE
+/**
+ * scx_prio_less - Task ordering for core-sched
+ * @a: task A
+ * @b: task B
+ *
+ * Core-sched is implemented as an additional scheduling layer on top of the
+ * usual sched_class'es and needs to find out the expected task ordering. For
+ * SCX, core-sched calls this function to interrogate the task ordering.
+ *
+ * Unless overridden by ops.core_sched_before(), @p->scx->core_sched_at is used
+ * to implement the default task ordering. The older the timestamp, the higher
+ * prority the task - the global FIFO ordering matching the default scheduling
+ * behavior.
+ *
+ * When ops.core_sched_before() is enabled, @p->scx->core_sched_at is used to
+ * implement FIFO ordering within each local DSQ. See pick_task_scx().
+ */
+bool scx_prio_less(const struct task_struct *a, const struct task_struct *b,
+		   bool in_fi)
+{
+	/*
+	 * The const qualifiers are dropped from task_struct pointers when
+	 * calling ops.core_sched_before(). Accesses are controlled by the
+	 * verifier.
+	 */
+	if (SCX_HAS_OP(core_sched_before) && !scx_ops_disabling())
+		return SCX_CALL_OP_2TASKS_RET(SCX_KF_REST, core_sched_before,
+					      (struct task_struct *)a,
+					      (struct task_struct *)b);
+	else
+		return time_after64(a->scx->core_sched_at, b->scx->core_sched_at);
+}
+
+/**
+ * pick_task_scx - Pick a candidate task for core-sched
+ * @rq: rq to pick the candidate task from
+ *
+ * Core-sched calls this function on each SMT sibling to determine the next
+ * tasks to run on the SMT siblings. balance_one() has been called on all
+ * siblings and put_prev_task_scx() has been called only for the current CPU.
+ *
+ * As put_prev_task_scx() hasn't been called on remote CPUs, we can't just look
+ * at the first task in the local dsq. @rq->curr has to be considered explicitly
+ * to mimic %SCX_TASK_BAL_KEEP.
+ */
+static struct task_struct *pick_task_scx(struct rq *rq)
+{
+	struct task_struct *curr = rq->curr;
+	struct task_struct *first = first_local_task(rq);
+
+	if (curr->scx->flags & SCX_TASK_QUEUED) {
+		/* is curr the only runnable task? */
+		if (!first)
+			return curr;
+
+		/*
+		 * Does curr trump first? We can always go by core_sched_at for
+		 * this comparison as it represents global FIFO ordering when
+		 * the default core-sched ordering is used and local-DSQ FIFO
+		 * ordering otherwise.
+		 *
+		 * We can have a task with an earlier timestamp on the DSQ. For
+		 * example, when a current task is preempted by a sibling
+		 * picking a different cookie, the task would be requeued at the
+		 * head of the local DSQ with an earlier timestamp than the
+		 * core-sched picked next task. Besides, the BPF scheduler may
+		 * dispatch any tasks to the local DSQ anytime.
+		 */
+		if (curr->scx->slice && time_before64(curr->scx->core_sched_at,
+						     first->scx->core_sched_at))
+			return curr;
+	}
+
+	return first;	/* this may be %NULL */
+}
+#endif	/* CONFIG_SCHED_CORE */
+
+static enum scx_cpu_preempt_reason
+preempt_reason_from_class(const struct sched_class *class)
+{
+#ifdef CONFIG_SMP
+	if (class == &stop_sched_class)
+		return SCX_CPU_PREEMPT_STOP;
+#endif
+	if (class == &dl_sched_class)
+		return SCX_CPU_PREEMPT_DL;
+	if (class == &rt_sched_class)
+		return SCX_CPU_PREEMPT_RT;
+	return SCX_CPU_PREEMPT_UNKNOWN;
 }
 
 void __scx_notify_pick_next_task(struct rq *rq, struct task_struct *task,
@@ -2594,8 +1923,18 @@ void __scx_notify_pick_next_task(struct rq *rq, struct task_struct *task,
 	 * ->cpu_release() complements ->cpu_acquire(), which is emitted the
 	 *  next time that balance_scx() is invoked.
 	 */
-	if (!rq->scx->cpu_released)
+	if (!rq->scx->cpu_released) {
+		if (SCX_HAS_OP(cpu_release)) {
+			struct scx_cpu_release_args args = {
+				.reason = preempt_reason_from_class(active),
+				.task = task,
+			};
+
+			SCX_CALL_OP(SCX_KF_CPU_RELEASE,
+				    cpu_release, cpu_of(rq), &args);
+		}
 		rq->scx->cpu_released = true;
+	}
 }
 
 #ifdef CONFIG_SMP
@@ -2616,211 +1955,86 @@ static s32 scx_pick_idle_cpu(const struct cpumask *cpus_allowed)
 	int cpu;
 
 	do {
-		cpu = cpumask_any_and_distribute(idle_masks.cpu, cpus_allowed);
-		if (cpu >= nr_cpu_ids)
-			return -EBUSY;
+		cpu = cpumask_any_and_distribute(idle_masks.smt, cpus_allowed);
+		if (cpu < nr_cpu_ids) {
+			const struct cpumask *sbm = topology_sibling_cpumask(cpu);
+
+			/*
+			 * If offline, @cpu is not its own sibling and we can
+			 * get caught in an infinite loop as @cpu is never
+			 * cleared from idle_masks.smt. Clear @cpu directly in
+			 * such cases.
+			 */
+			if (likely(cpumask_test_cpu(cpu, sbm)))
+				cpumask_andnot(idle_masks.smt, idle_masks.smt, sbm);
+			else
+				cpumask_andnot(idle_masks.smt, idle_masks.smt, cpumask_of(cpu));
+		} else {
+			cpu = cpumask_any_and_distribute(idle_masks.cpu, cpus_allowed);
+			if (cpu >= nr_cpu_ids)
+				return -EBUSY;
+		}
 	} while (!test_and_clear_cpu_idle(cpu));
 
 	return cpu;
 }
 
-
-static bool prev_cpu_misfit(int prev)
-{
-	if (!is_partial_enabled() && is_partial_cpu(prev))
-		return true;
-
-	return false;
-}
-
-static int heavy_rt_placement(struct task_struct *p, int prev)
-{
-	struct cpumask tmp = {.bits = {0}};
-	int cpu;
-	u64 util;
-
-        trace_android_vh_get_util(-1, p, &util);
-
-	if (!rt_prio(p->prio))
-		return -EFAULT;
-
-	if ((util < misfit_ds))
-		return -EFAULT;
-
-	if (is_partial_enabled())
-		cpumask_or(&tmp, iso_masks.big, iso_masks.partial);
-	else
-		cpumask_copy(&tmp, iso_masks.big);
-
-	cpu = scx_pick_idle_cpu(&tmp);
-	if (cpu >= 0)
-                return cpu;
-
-	if (cpumask_test_cpu(prev, iso_masks.big) ||
-		(is_partial_enabled() && is_partial_cpu(prev)))
-		return prev;
-
-	return cpumask_first(&tmp);
-}
-
-static int spec_task_before_pick_idle(struct task_struct *p, int prev)
-{
-	int cpu;
-
-	cpu = heavy_rt_placement(p, prev);
-	if (cpu >= 0)
-		return cpu;
-	return -EFAULT;
-}
-
-
-/* per cluster or per cpu? */
-static int big_distribute_mask_prev;
-static int little_distribute_mask_prev;
-static int compat_32bit_distribute_mask_prev;
-
-static int cpumask_distribute_next(struct cpumask *mask, int *prev)
-{
-	int p = *prev, n;
-
-	n = find_next_bit_wrap(cpumask_bits(mask), nr_cpumask_bits, p + 1);
-	if (n < nr_cpu_ids)
-		WRITE_ONCE(*prev, n);
-	return n;
-}
-
-static int repick_fallback_cpu(void)
-{
-	/*
-	 * partial cpu follow big cluster's Scheduling policy,
-	 * simply return first bit cpu.
-	 */
-	return cpumask_distribute_next(iso_masks.big, &big_distribute_mask_prev);
-}
-
-/*
- * Must return a valid cpu num, as this task's cpu.
- */
-static int select_cpu_from_cluster(struct task_struct *p, int prev_cpu,
-					struct cpumask *mask, int *prev_mask)
-{
-	int cpu;
-
-	cpu = scx_pick_idle_cpu(mask);
-	if (cpu >= 0)
-		return cpu;
-	return cpumask_distribute_next(mask, prev_mask);
-}
-
-static bool task_only_blongs_to_cluster(struct task_struct *p, enum cpu_type type)
-{
-	int idx;
-	struct cluster_ctx ctx;
-
-	idx = find_idx_from_task(p);
-	if (idx < NON_PERIOD_START || idx >= MAX_GLOBAL_DSQS)
-		return false;
-
-	gen_cluster_ctx(&ctx, type);
-	if (idx >= ctx.lower && idx < ctx.upper)
-		return true;
-	return false;
-}
-
-static bool is_valid_cpu(int cpu)
-{
-	return (cpu >= 0) && (cpu < nr_cpu_ids);
-}
-
 static s32 scx_select_cpu_dfl(struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
-	s32 cpu = -1;
-	struct cpumask mask = {.bits = {0}};
-	int is_32bit = test_ti_thread_flag(&p->thread_info, TIF_32BIT);
-	if (is_32bit) {
-		cpumask_and(&mask, cpu_active_mask, system_32bit_el0_cpumask());
-		cpu = select_cpu_from_cluster(p, prev_cpu, &mask, &compat_32bit_distribute_mask_prev);
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
-		return cpu;
-	}
+	s32 cpu;
 
-	trace_android_vh_scx_select_cpu_dfl(p, &cpu);
-	if (is_valid_cpu(cpu)) {
-		set_bit(ffs(SCX_TASK_ENQ_LOCAL), (unsigned long*)&p->scx->flags);
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
-		return cpu;
-	}
-
-	/* Backup cpus ctrl. */
-	partial_dynamic_ctrl();
-
-	/* For critical tasks, isolate task will return above.*/
-	if (is_critical_app_task_without_isolate(p)) {
-		cpu = select_cpu_from_cluster(p, prev_cpu, iso_masks.big, &big_distribute_mask_prev);
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
-		if (is_valid_cpu(cpu))
-			return cpu;
-	}
-	/* Enqueue to pcp dsq, not local. */
-	if (p->nr_cpus_allowed == 1) {
-		cpu = cpumask_any(p->cpus_ptr);
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
-                return cpu;
-        }
-
-	/* For non-period global dsq, not contain pcp task. */
-	if (task_only_blongs_to_cluster(p, LITTLE)) {
-		cpumask_copy(&mask, iso_masks.little);
-		if (unlikely(l_need_rescue))
-			cpumask_or(&mask, iso_masks.partial, &mask);
-		cpu = select_cpu_from_cluster(p, prev_cpu, &mask, &little_distribute_mask_prev);
-		slim_stats_record(SELECT_CPU, 1, 0, 0);
-		if (is_valid_cpu(cpu))
-			return cpu;
-	}
-	if (task_only_blongs_to_cluster(p, BIG)) {
-		cpumask_copy(&mask, iso_masks.big);
-		if (unlikely(b_need_rescue))
-			cpumask_or(&mask, iso_masks.partial, &mask);
-		cpu = select_cpu_from_cluster(p, prev_cpu, &mask, &big_distribute_mask_prev);
-		slim_stats_record(SELECT_CPU, 1, 0, 0);
-		if (is_valid_cpu(cpu))
-			return cpu;
-	}
-
-	cpu = spec_task_before_pick_idle(p, prev_cpu);
-	if (is_valid_cpu(cpu)) {
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
-		return cpu;
-	}
-
-	/* if the previous CPU is idle, dispatch directly to it */
-	if (test_and_clear_cpu_idle(prev_cpu) && is_valid_cpu(prev_cpu)) {
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
+	if (!static_branch_likely(&scx_builtin_idle_enabled)) {
+		scx_ops_error("built-in idle tracking is disabled");
 		return prev_cpu;
 	}
 
-	cpu = scx_pick_idle_cpu(cpu_possible_mask);
-	if (is_valid_cpu(cpu)) {
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
+	/*
+	 * If WAKE_SYNC and the machine isn't fully saturated, wake up @p to the
+	 * local DSQ of the waker.
+	 */
+	if ((wake_flags & SCX_WAKE_SYNC) && p->nr_cpus_allowed > 1 &&
+	    scx_has_idle_cpus && !(current->flags & PF_EXITING)) {
+		cpu = smp_processor_id();
+		if (cpumask_test_cpu(cpu, p->cpus_ptr)) {
+			p->scx->flags |= SCX_TASK_ENQ_LOCAL;
+			return cpu;
+		}
+	}
+
+	/* if the previous CPU is idle, dispatch directly to it */
+	if (test_and_clear_cpu_idle(prev_cpu)) {
+		p->scx->flags |= SCX_TASK_ENQ_LOCAL;
+		return prev_cpu;
+	}
+
+	if (p->nr_cpus_allowed == 1)
+		return prev_cpu;
+
+	cpu = scx_pick_idle_cpu(p->cpus_ptr);
+	if (cpu >= 0) {
+		p->scx->flags |= SCX_TASK_ENQ_LOCAL;
 		return cpu;
 	}
 
-	/* Misfit, select a new task. */
-	if (prev_cpu_misfit(prev_cpu)) {
-		slim_stats_record(SELECT_CPU, 0, 0, 0);
-		cpu = repick_fallback_cpu();
-		if (is_valid_cpu(cpu))
-			return cpu;
-	}
-
-	slim_stats_record(SELECT_CPU, 0, 0, 0);
 	return prev_cpu;
 }
 
 static int select_task_rq_scx(struct task_struct *p, int prev_cpu, int wake_flags)
 {
-	return scx_select_cpu_dfl(p, prev_cpu, wake_flags);
+	if (SCX_HAS_OP(select_cpu)) {
+		s32 cpu;
+
+		cpu = SCX_CALL_OP_TASK_RET(SCX_KF_REST, select_cpu, p, prev_cpu,
+					   wake_flags);
+		if (ops_cpu_valid(cpu)) {
+			return cpu;
+		} else {
+			scx_ops_error("select_cpu returned invalid cpu %d", cpu);
+			return prev_cpu;
+		}
+	} else {
+		return scx_select_cpu_dfl(p, prev_cpu, wake_flags);
+	}
 }
 
 static void set_cpus_allowed_scx(struct task_struct *p,
@@ -2828,14 +2042,25 @@ static void set_cpus_allowed_scx(struct task_struct *p,
 				u32 flags)
 {
 	set_cpus_allowed_common(p, new_mask, flags);
+
+	/*
+	 * The effective cpumask is stored in @p->cpus_ptr which may temporarily
+	 * differ from the configured one in @p->cpus_mask. Always tell the bpf
+	 * scheduler the effective one.
+	 *
+	 * Fine-grained memory write control is enforced by BPF making the const
+	 * designation pointless. Cast it away when calling the operation.
+	 */
+	if (SCX_HAS_OP(set_cpumask))
+		SCX_CALL_OP_TASK(SCX_KF_REST, set_cpumask, p,
+				 (struct cpumask *)p->cpus_ptr);
 }
 
 static void reset_idle_masks(void)
 {
-	cpumask_or(idle_masks.cpu, idle_masks.cpu, iso_masks.little);
-	cpumask_or(idle_masks.cpu, idle_masks.cpu, iso_masks.big);
-	if (is_partial_enabled())
-		cpumask_or(idle_masks.cpu, idle_masks.cpu, iso_masks.partial);
+	/* consider all cpus idle, should converge to the actual state quickly */
+	cpumask_setall(idle_masks.cpu);
+	cpumask_setall(idle_masks.smt);
 	scx_has_idle_cpus = true;
 }
 
@@ -2844,8 +2069,11 @@ void __scx_update_idle(struct rq *rq, bool idle)
 	int cpu = cpu_of(rq);
 	struct cpumask *sib_mask = topology_sibling_cpumask(cpu);
 
-	if (skip_update_idle())
-		return;
+	if (SCX_HAS_OP(update_idle)) {
+		SCX_CALL_OP(SCX_KF_REST, update_idle, cpu_of(rq), idle);
+		if (!static_branch_unlikely(&scx_builtin_idle_enabled))
+			return;
+	}
 
 	if (idle) {
 		cpumask_set_cpu(cpu, idle_masks.cpu);
@@ -2883,6 +2111,7 @@ static bool check_rq_for_timeouts(struct rq *rq)
 	struct sched_ext_entity *entity;
 	struct task_struct *p;
 	struct rq_flags rf;
+	bool timed_out = false;
 
 	rq_lock_irqsave(rq, &rf);
 	list_for_each_entry(entity, &rq->scx->watchdog_list, watchdog_node) {
@@ -2892,154 +2121,134 @@ static bool check_rq_for_timeouts(struct rq *rq)
 		last_runnable = p->scx->runnable_at;
 
 		if (unlikely(time_after(jiffies,
-					last_runnable + scx_watchdog_timeout)) || watchdog_enable) {
+					last_runnable + scx_watchdog_timeout))) {
 			u32 dur_ms = jiffies_to_msecs(jiffies - last_runnable);
 
-			rq_unlock_irqrestore(rq, &rf);
-			WRITE_ONCE(sw_type, SCX_SWITCH_ERR_WDT);
-			SCX_FATAL_INFO_FN(SCX_EXIT_ERROR_STALL, "%-12s[%d] failed to run for %u.%03us,"
-						"dsq=%d,"
-						"mask=%*pb",
-					   	p->comm, p->pid,
-					   	dur_ms / 1000, dur_ms % 1000,
-						dsq_id_to_internal(p->scx->dsq),
-						cpumask_pr_args(&p->cpus_mask));
-			return 1;
+			scx_ops_error_type(SCX_EXIT_ERROR_STALL,
+					   "%s[%d] failed to run for %u.%03us",
+					   p->comm, p->pid,
+					   dur_ms / 1000, dur_ms % 1000);
+			timed_out = true;
+			break;
 		}
 	}
 	rq_unlock_irqrestore(rq, &rf);
 
-	return 0;
+	return timed_out;
 }
 
 static void scx_watchdog_workfn(struct work_struct *work)
 {
 	int cpu;
-	bool timeout;
 
 	scx_watchdog_timestamp = jiffies;
 
 	for_each_online_cpu(cpu) {
-		timeout = check_rq_for_timeouts(cpu_rq(cpu));
-		if (unlikely(timeout))
+		if (unlikely(check_rq_for_timeouts(cpu_rq(cpu))))
 			break;
 
 		cond_resched();
 	}
-	if (!timeout)
-		queue_delayed_work(system_unbound_wq, to_delayed_work(work),
-				scx_watchdog_timeout / 2);
-}
-
-static void set_pcp_round(struct rq *rq)
-{
-	int cpu = cpu_of(rq);
-
-	if (atomic64_read(&pcp_dsq_round) != per_cpu(pcp_info, cpu).pcp_seq) {
-		per_cpu(pcp_info, cpu).pcp_seq = atomic64_read(&pcp_dsq_round);
-		per_cpu(pcp_info, cpu).pcp_round = true;
-		scx_info_systrace("C|9999|pcp_%d_round|%d\n", cpu, true);
-		per_cpu(pcp_info, cpu).rtime = 0;
-		systrace_output_rtime_state(&per_cpu(pcp_ldsq, cpu),
-                                        per_cpu(pcp_info, cpu).rtime);
-	}
-}
-
-
-/*
- * Just for debug: output ext on/off state per 10s.
- */
-#define OUTPUT_INTVAL	(msecs_to_jiffies(10 * 1000))
-static void inform_ext_onoff_from_systrace(void)
-{
-	static unsigned long __read_mostly next_print;
-
-	if (time_before(jiffies, READ_ONCE(next_print)))
-		return;
-
-	WRITE_ONCE(next_print, jiffies + OUTPUT_INTVAL);
-	scx_output_systrace("C|9999|scx_status|%d\n", curr_ss);
-	scx_internal_systrace("C|9999|partial_enable|%d\n", is_partial_enabled());
-	scx_internal_systrace("C|9999|l_need_rescue|%d\n", is_little_need_rescue());
-	scx_internal_systrace("C|9999|b_need_rescue|%d\n", is_big_need_rescue());
-	scx_internal_systrace("C|9999|free_iso|%d\n", is_iso_par_free());
-	scx_internal_systrace("C|9999|iso_free_rescue|%d\n", iso_free_rescue);
-}
-
-void scx_notify_sched_tick(void)
-{
-	unsigned long last_check;
-	int cpu = smp_processor_id();
-	struct rq *rq = cpu_rq(cpu);
-
-	scx_scheduler_tick();
-
-	if (!scx_enabled())
-		return;
-
-	last_check = scx_watchdog_timestamp;
-	if (unlikely(time_after(jiffies, last_check + scx_watchdog_timeout))) {
-		u32 dur_ms = jiffies_to_msecs(jiffies - last_check);
-
-		SCX_FATAL_INFO_FN(SCX_EXIT_ERROR_STALL,
-				"watchdog failed to check in for %u.%03us",
-				dur_ms / 1000, dur_ms % 1000);
-	}
-	scan_timeout(rq);
+	queue_delayed_work(system_unbound_wq, to_delayed_work(work),
+			   scx_watchdog_timeout / 2);
 }
 
 static void task_tick_scx(struct rq *rq, struct task_struct *curr, int queued)
 {
 	update_curr_scx(rq);
-
-	set_pcp_round(rq);
-
-	trace_android_vh_hmbird_update_load(curr, rq, TASK_UPDATE, rq->clock);
+	//scx_update_task_ravg(curr, rq, TASK_UPDATE, rq->clock);
 	/*
 	 * While disabling, always resched and refresh core-sched timestamp as
 	 * we can't trust the slice management or ops.core_sched_before().
 	 */
-	if (scx_ops_disabling())
+	if (scx_ops_disabling()) {
 		curr->scx->slice = 0;
+		touch_core_sched(rq, curr);
+	}
 
 	if (!curr->scx->slice)
 		resched_curr(rq);
-
-	inform_ext_onoff_from_systrace();
 }
+
+#define SCX_ENABLE_ARGS_INIT_CGROUP(tg)
 
 static int scx_ops_prepare_task(struct task_struct *p, struct task_group *tg)
 {
-	scx_cond_deferred_err(TASK_OPS_PREPPED, test_bit(ffs(SCX_TASK_OPS_PREPPED),
-				(unsigned long*)&p->scx->flags), "task = %s\n", p->comm);
+	int ret;
+
+	WARN_ON_ONCE(p->scx->flags & SCX_TASK_OPS_PREPPED);
 
 	p->scx->disallow = false;
 
-	trace_android_vh_hmbird_init_task(p);
+	if (SCX_HAS_OP(prep_enable)) {
+		struct scx_enable_args args = {
+			SCX_ENABLE_ARGS_INIT_CGROUP(tg)
+		};
 
-	set_bit(ffs(SCX_TASK_OPS_PREPPED), (unsigned long*)&p->scx->flags);
-	set_bit(ffs(SCX_TASK_WATCHDOG_RESET), (unsigned long*)&p->scx->flags);
+		ret = SCX_CALL_OP_RET(SCX_KF_SLEEPABLE, prep_enable, p, &args);
+		if (unlikely(ret)) {
+			ret = ops_sanitize_err("prep_enable", ret);
+			return ret;
+		}
+	}
+	//scx_sched_init_task(p);
+
+	if (p->scx->disallow) {
+		struct rq *rq;
+		struct rq_flags rf;
+
+		rq = task_rq_lock(p, &rf);
+
+		/*
+		 * We're either in fork or load path and @p->policy will be
+		 * applied right after. Reverting @p->policy here and rejecting
+		 * %SCHED_EXT transitions from scx_check_setscheduler()
+		 * guarantees that if ops.prep_enable() sets @p->disallow, @p
+		 * can never be in SCX.
+		 */
+		if (p->policy == SCHED_EXT) {
+			p->policy = SCHED_NORMAL;
+			atomic64_inc(&scx_nr_rejected);
+		}
+
+		task_rq_unlock(rq, p, &rf);
+	}
+
+	p->scx->flags |= (SCX_TASK_OPS_PREPPED | SCX_TASK_WATCHDOG_RESET);
 	return 0;
 }
 
 static void scx_ops_enable_task(struct task_struct *p)
 {
 	lockdep_assert_rq_held(task_rq(p));
-	scx_cond_deferred_err(TASK_OPS_UNPREPPED, !test_bit(ffs(SCX_TASK_OPS_PREPPED),
-				(unsigned long*)&p->scx->flags), "task = %s\n", p->comm);
+	WARN_ON_ONCE(!(p->scx->flags & SCX_TASK_OPS_PREPPED));
 
-	clear_bit(ffs(SCX_TASK_OPS_PREPPED), (unsigned long*)&p->scx->flags);
-	set_bit(ffs(SCX_TASK_OPS_ENABLED), (unsigned long*)&p->scx->flags);
+	if (SCX_HAS_OP(enable)) {
+		struct scx_enable_args args = {
+			SCX_ENABLE_ARGS_INIT_CGROUP(task_group(p))
+		};
+		SCX_CALL_OP_TASK(SCX_KF_REST, enable, p, &args);
+	}
+	p->scx->flags &= ~SCX_TASK_OPS_PREPPED;
+	p->scx->flags |= SCX_TASK_OPS_ENABLED;
 }
 
 static void scx_ops_disable_task(struct task_struct *p)
 {
 	lockdep_assert_rq_held(task_rq(p));
 
-	if (test_bit(ffs(SCX_TASK_OPS_PREPPED), (unsigned long*)&p->scx->flags)) {
-		clear_bit(ffs(SCX_TASK_OPS_PREPPED), (unsigned long*)&p->scx->flags);
-	} else if (test_bit(ffs(SCX_TASK_OPS_ENABLED), (unsigned long*)&p->scx->flags)) {
-		clear_bit(ffs(SCX_TASK_OPS_ENABLED), (unsigned long*)&p->scx->flags);
+	if (p->scx->flags & SCX_TASK_OPS_PREPPED) {
+		if (SCX_HAS_OP(cancel_enable)) {
+			struct scx_enable_args args = {
+				SCX_ENABLE_ARGS_INIT_CGROUP(task_group(p))
+			};
+			SCX_CALL_OP(SCX_KF_REST, cancel_enable, p, &args);
+		}
+		p->scx->flags &= ~SCX_TASK_OPS_PREPPED;
+	} else if (p->scx->flags & SCX_TASK_OPS_ENABLED) {
+		if (SCX_HAS_OP(disable))
+			SCX_CALL_OP(SCX_KF_REST, disable, p);
+		p->scx->flags &= ~SCX_TASK_OPS_ENABLED;
 	}
 }
 
@@ -3064,33 +2273,31 @@ static void refresh_scx_weight(struct task_struct *p)
 {
 	lockdep_assert_rq_held(task_rq(p));
 	set_task_scx_weight(p);
+	if (SCX_HAS_OP(set_weight))
+		SCX_CALL_OP_TASK(SCX_KF_REST, set_weight, p, p->scx->weight);
 }
 
-int scx_pre_fork(struct task_struct *p)
+void scx_pre_fork(struct task_struct *p)
 {
-	int ret = 0;
-
 	p->scx = kmalloc(sizeof(struct sched_ext_entity), GFP_KERNEL);
 	if (!p->scx) {
-		ret = -1;
 		goto lock;
 	}
 
-	p->scx->dsq              = NULL;
+	p->scx->dsq = NULL;
 	INIT_LIST_HEAD(&p->scx->dsq_node.fifo);
 	RB_CLEAR_NODE(&p->scx->dsq_node.priq);
 	INIT_LIST_HEAD(&p->scx->watchdog_node);
-	p->scx->flags            = 0;
-	p->scx->weight           = 0;
-	p->scx->sticky_cpu       = -1;
-	p->scx->holding_cpu      = -1;
-	p->scx->kf_mask          = 0;
+	p->scx->flags = 0;
+	p->scx->weight = 0;
+	p->scx->sticky_cpu = -1;
+	p->scx->holding_cpu = -1;
+	p->scx->kf_mask = 0;
 	atomic64_set(&p->scx->ops_state, 0);
-	p->scx->runnable_at      = INITIAL_JIFFIES;
-	p->scx->slice            = SCX_SLICE_DFL;
-	p->scx->task             = p;
-	p->scx->sched_class      = &ext_sched_class;
-	sched_set_sched_prop(p, 0);
+	p->scx->runnable_at = INITIAL_JIFFIES;
+	p->scx->slice = SCX_SLICE_DFL;
+	p->scx->task = p;
+	p->sched_prop = 0;
 
 	/*
 	 * BPF scheduler enable/disable paths want to be able to iterate and
@@ -3100,8 +2307,6 @@ int scx_pre_fork(struct task_struct *p)
 	 */
 lock:
 	percpu_down_read(&scx_fork_rwsem);
-
-	return ret;
 }
 
 int scx_fork(struct task_struct *p)
@@ -3145,12 +2350,6 @@ void scx_cancel_fork(struct task_struct *p)
 {
 	if (scx_enabled())
 		scx_ops_disable_task(p);
-
-	if (p->scx) {
-		kfree(p->scx);
-		p->scx = NULL;
-	}
-
 	percpu_up_read(&scx_fork_rwsem);
 }
 
@@ -3166,8 +2365,7 @@ void sched_ext_free(struct task_struct *p)
 	 * @p is off scx_tasks and wholly ours. scx_ops_enable()'s PREPPED ->
 	 * ENABLED transitions can't race us. Disable ops for @p.
 	 */
-	if (test_bit(ffs(SCX_TASK_OPS_PREPPED), (unsigned long*)&p->scx->flags) ||
-		test_bit(ffs(SCX_TASK_OPS_ENABLED), (unsigned long*)&p->scx->flags)) {
+	if (p->scx->flags & (SCX_TASK_OPS_PREPPED | SCX_TASK_OPS_ENABLED)) {
 		struct rq_flags rf;
 		struct rq *rq;
 
@@ -3175,49 +2373,13 @@ void sched_ext_free(struct task_struct *p)
 		scx_ops_disable_task(p);
 		task_rq_unlock(rq, p, &rf);
 	}
-	if (p->scx) {
-		kfree(p->scx);
-		p->scx = NULL;
-	}
 }
 
 static void prio_changed_scx(struct rq *rq, struct task_struct *p, int oldprio)
 {
 }
 
-
-static void check_preempt_curr_scx(struct rq *rq, struct task_struct *p, int wake_flags)
-{
-	int check_result = -1;
-	enum cpu_type type;
-	int sp_dl;
-
-	trace_android_vh_check_preempt_curr_scx(rq, p, wake_flags, &check_result);
-
-	if (check_result > 0)
-		goto preempt;
-
-	if ((is_pipeline_task(p) && !is_pipeline_task(rq->curr)) ||
-            (is_critical_system_task(p) && !is_critical_system_task(rq->curr)))
-        goto preempt;
-
-	sp_dl = find_idx_from_task(p);
-	if ((sp_dl >= SCHED_PROP_DEADLINE_LEVEL1))
-		return;
-
-	type = cpu_cluster(cpu_of(rq));
-	if (type == EXCLUSIVE || ((type == PARTIAL) && !is_partial_enabled()))
-		return;
-
-	if (rq->curr->prio > p->prio)
-		goto preempt;
-
-	return;
-preempt:
-	scx_info_trace("<preempt>task:%s(pid:%d,prio:%d) preempt task:%s(pid:%d,prio:%d)\n",
-				p->comm, p->pid, p->prio, rq->curr->comm, rq->curr->pid, rq->curr->prio);
-	resched_curr(rq);
-}
+static void check_preempt_curr_scx(struct rq *rq, struct task_struct *p,int wake_flags) {}
 static void switched_to_scx(struct rq *rq, struct task_struct *p) {}
 
 int scx_check_setscheduler(struct task_struct *p, int policy)
@@ -3252,11 +2414,8 @@ bool scx_can_stop_tick(struct rq *rq)
 }
 #endif
 
-int scx_tg_online(struct task_group *tg)
-{
-	tg->scx_deadline_idx = -1;
-	return 0;
-}
+static inline void scx_cgroup_lock(void) {}
+static inline void scx_cgroup_unlock(void) {}
 
 /*
  * Omitted operations:
@@ -3291,6 +2450,11 @@ DEFINE_SCHED_CLASS(ext) = {
 	.select_task_rq		= select_task_rq_scx,
 	.set_cpus_allowed	= set_cpus_allowed_scx,
 #endif
+
+#ifdef CONFIG_SCHED_CORE
+	.pick_task		= pick_task_scx,
+#endif
+
 	.task_tick		= task_tick_scx,
 
 	.switched_to		= switched_to_scx,
@@ -3302,19 +2466,8 @@ DEFINE_SCHED_CLASS(ext) = {
 	.uclamp_enabled		= 0,
 #endif
 };
-EXPORT_SYMBOL_GPL(ext_sched_class);
 
-/*
- * Must with rq lock held.
- */
-bool task_is_scx(struct task_struct *p)
-{
-	return p->sched_class == &ext_sched_class;
-}
-EXPORT_SYMBOL_GPL(task_is_scx);
-
-
-void init_dsq(struct scx_dispatch_q *dsq, u64 dsq_id)
+static void init_dsq(struct scx_dispatch_q *dsq, u64 dsq_id)
 {
 	memset(dsq, 0, sizeof(*dsq));
 
@@ -3323,16 +2476,40 @@ void init_dsq(struct scx_dispatch_q *dsq, u64 dsq_id)
 	dsq->id = dsq_id;
 }
 
-static int scx_cgroup_init(void)
+static struct scx_dispatch_q *create_dsq(u64 dsq_id, int node)
 {
-	struct cgroup_subsys_state *css;
+	struct scx_dispatch_q *dsq;
 
-	css_for_each_descendant_pre(css, &root_task_group.css) {
-		struct task_group *tg = css_tg(css);
-		cgrp_dsq_idx_init(css->cgroup, tg);
-	}
-	return 0;
+	if (dsq_id & SCX_DSQ_FLAG_BUILTIN)
+		return ERR_PTR(-EINVAL);
+
+	dsq = kmalloc_node(sizeof(*dsq), GFP_ATOMIC, node);
+	if (!dsq)
+		return ERR_PTR(-ENOMEM);
+
+	init_dsq(dsq, dsq_id);
+
+	return dsq;
 }
+
+static void free_dsq_irq_workfn(struct irq_work *irq_work)
+{
+	struct llist_node *to_free = llist_del_all(&dsqs_to_free);
+	struct scx_dispatch_q *dsq, *tmp_dsq;
+
+	llist_for_each_entry_safe(dsq, tmp_dsq, to_free, free_node)
+		kfree_rcu(dsq);
+}
+
+static DEFINE_IRQ_WORK(free_dsq_irq_work, free_dsq_irq_workfn);
+
+static void destroy_dsq(u64 dsq_id)
+{
+}
+
+static void scx_cgroup_exit(void) {}
+static int scx_cgroup_init(void) { return 0; }
+static void scx_cgroup_config_knobs(void) {}
 
 /*
  * Used by sched_fork() and __setscheduler_prio() to pick the matching
@@ -3340,173 +2517,78 @@ static int scx_cgroup_init(void)
  */
 bool task_on_scx(struct task_struct *p)
 {
-	return scx_enabled();
+	if (!scx_enabled() || scx_ops_disabling())
+		return false;
+	if (READ_ONCE(scx_switching_all))
+		return true;
+	return p->policy == SCHED_EXT;
 }
 
-/* Protected by scx_ops_enable_mutex. */
-static void update_scx_enable(bool enable)
+static void scx_ops_fallback_enqueue(struct task_struct *p, u64 enq_flags)
 {
-	static bool prev = false;
-
-	if (prev == enable)
-		return;
-
-	prev = enable;
-	WRITE_ONCE(tick_sched_clock, 0);
-	if (enable)
-		atomic_set_release(&set_sched_clock_prepare, true);
-	trace_android_rvh_hmbird_update_load_enable(enable);
-}
-
-static void __setscheduler_prio(struct task_struct *p, int prio)
-{
-	bool on_scx = task_on_scx(p);
-
-	if (p->sched_class == &stop_sched_class) {}
-	else if (dl_prio(prio))
-		p->sched_class = &dl_sched_class;
-	else if (on_scx && rt_prio(prio))
-		p->sched_class = &ext_sched_class;
-	else if (rt_prio(prio))
-		p->sched_class = &rt_sched_class;
-	else if (on_scx)
-		p->sched_class = &ext_sched_class;
+	if (enq_flags & SCX_ENQ_LAST)
+		scx_bpf_dispatch(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, enq_flags);
 	else
-		p->sched_class = &fair_sched_class;
-
-	p->prio = prio;
+		scx_bpf_dispatch(p, SCX_DSQ_GLOBAL, SCX_SLICE_DFL, enq_flags);
 }
 
-/*
- * Heartbeat, avoid scx keep running while APP already exit.
- * Check whether APP send alive-signal periodly.
- */
-#define HEARTBEAT_TIMEOUT		(msecs_to_jiffies(2500))
-#define HEARTBEAT_CHECK_INTERVAL	(msecs_to_jiffies(1000))
-static struct timer_list hb_timer;
-static unsigned long next_hb;
-
-void hb_timer_handler(struct timer_list *timer)
-{
-	if (!heartbeat_enable)
-		goto refill;
-
-	pr_debug("<hmbird_sched>: enter timer.\n");
-	if (heartbeat) {
-		heartbeat = 0;
-		WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
-		scx_info_trace("<hearbeat>:detect feed dog.\n");
-	}
-
-	/* can't detect heartbeat, disable ext. */
-	if(time_after(jiffies, READ_ONCE(next_hb))) {
-		WRITE_ONCE(sw_type, SCX_SWITCH_ERR_HB);
-		SCX_FATAL_INFO_FN(SCX_EXIT_ERROR_HEARTBEAT, "can't detect heartbeat, disable ext");
-	}
-refill:
-	mod_timer(&hb_timer, jiffies + HEARTBEAT_CHECK_INTERVAL);
-}
-
-static void hb_timer_start(void)
-{
-	mod_timer(&hb_timer, jiffies + HEARTBEAT_CHECK_INTERVAL);
-}
-
-static void hb_timer_init(void)
-{
-	timer_setup(&hb_timer, hb_timer_handler, 0);
-}
-
-static void hb_timer_exit(void)
-{
-	del_timer(&hb_timer);
-}
-
-static bool check_and_disable_cpuhp(void)
-{
-	struct rq *rq;
-	struct rq_flags rf;
-	int cpu;
-
-	cpu_hotplug_disable();
-	cpus_read_lock();
-	for_each_possible_cpu(cpu) {
-		rq = cpu_rq(cpu);
-		rq_lock_irqsave(rq, &rf);
-		if (!rq->online) {
-			rq_unlock_irqrestore(rq, &rf);
-			goto err_offline;
-		}
-		rq_unlock_irqrestore(rq, &rf);
-	}
-	cpus_read_unlock();
-	return true;
-
-err_offline:
-	cpus_read_unlock();
-	cpu_hotplug_enable();
-	return false;
-}
-
-static void reenable_cpuhp(void)
-{
-	cpu_hotplug_enable();
-}
-
-static void scheduler_switch_done(bool final_state)
-{
-	/* set scx_enable again, switch may fail. */
-	scx_enable = final_state;
-	/* reset heartbeat*/
-	WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
-
-	if (final_state)
-		hb_timer_start();
-	else
-		hb_timer_exit();
-}
-
-/**
- * ss : curr switch state
- * finish : success or fail
- * enable : curr operation is diabling or enabling?
- * fail_reason : string output when failed, empty string when success.
- */
-static void scx_switch_log(enum switch_stat ss, bool finish, bool enable, char *fail_reason)
-{
-	char *s1 = finish ? "finished" : "failed";
-	char *s2 = enable ? "enabled" : "disabled";
-
-	scx_internal_systrace("C|9999|scx_status|%d\n", ss);
-
-	if (ss == SCX_DISABLED || ss == SCX_ENABLED) {
-		sw_update(md_info, jiffies, finish, ss, READ_ONCE(sw_type));
-		scx_debug("<switch>: ext %s %s at jiffies = %lu, clock = %lu, reason = %s\n",
-				s2, s1, jiffies, (unsigned long)sched_clock(), fail_reason);
-	}
-	curr_ss = ss;
-}
+static void scx_ops_fallback_dispatch(s32 cpu, struct task_struct *prev) {}
 
 static void scx_ops_disable_workfn(struct kthread_work *work)
 {
+	struct scx_exit_info *ei = &scx_exit_info;
 	struct scx_task_iter sti;
 	struct task_struct *p;
-	int cpu;
+	const char *reason;
+	int i, cpu, type;
 
-	scx_switch_log(SCX_SWITCH_PREP, 0, 0, "");
+	type = atomic_read(&scx_exit_type);
+	while (true) {
+		/*
+		 * NONE indicates that a new scx_ops has been registered since
+		 * disable was scheduled - don't kill the new ops. DONE
+		 * indicates that the ops has already been disabled.
+		 */
+		if (type == SCX_EXIT_NONE || type == SCX_EXIT_DONE)
+			return;
+		if (atomic_try_cmpxchg(&scx_exit_type, &type, SCX_EXIT_DONE))
+			break;
+	}
+
 	cancel_delayed_work_sync(&scx_watchdog_work);
 
-	mutex_lock(&scx_ops_enable_mutex);
+	switch (type) {
+	case SCX_EXIT_UNREG:
+		reason = "BPF scheduler unregistered";
+		break;
+	case SCX_EXIT_SYSRQ:
+		reason = "disabled by sysrq-S";
+		break;
+	case SCX_EXIT_ERROR:
+		reason = "runtime error";
+		break;
+	case SCX_EXIT_ERROR_BPF:
+		reason = "scx_bpf_error";
+		break;
+	case SCX_EXIT_ERROR_STALL:
+		reason = "runnable task stall";
+		break;
+	default:
+		reason = "<UNKNOWN>";
+	}
+
+	ei->type = type;
+	strlcpy(ei->reason, reason, sizeof(ei->reason));
+
 	switch (scx_ops_set_enable_state(SCX_OPS_DISABLING)) {
 	case SCX_OPS_DISABLED:
+		pr_warn("sched_ext: ops error detected without ops (%s)\n",
+			scx_exit_info.msg);
 		WARN_ON_ONCE(scx_ops_set_enable_state(SCX_OPS_DISABLED) !=
 			     SCX_OPS_DISABLING);
-		scx_switch_log(SCX_DISABLED, 0, 0, "already disabled");
-		scheduler_switch_done(false);
-		mutex_unlock(&scx_ops_enable_mutex);
 		return;
 	case SCX_OPS_PREPPING:
-		fallthrough;
+		goto forward_progress_guaranteed;
 	case SCX_OPS_DISABLING:
 		/* shouldn't happen but handle it like ENABLING if it does */
 		WARN_ONCE(true, "sched_ext: duplicate disabling instance?");
@@ -3516,17 +2598,68 @@ static void scx_ops_disable_workfn(struct kthread_work *work)
 		break;
 	}
 
+	/*
+	 * DISABLING is set and ops was either ENABLING or ENABLED indicating
+	 * that the ops and static branches are set.
+	 *
+	 * We must guarantee that all runnable tasks make forward progress
+	 * without trusting the BPF scheduler. We can't grab any mutexes or
+	 * rwsems as they might be held by tasks that the BPF scheduler is
+	 * forgetting to run, which unfortunately also excludes toggling the
+	 * static branches.
+	 *
+	 * Let's work around by overriding a couple ops and modifying behaviors
+	 * based on the DISABLING state and then cycling the tasks through
+	 * dequeue/enqueue to force global FIFO scheduling.
+	 *
+	 * a. ops.enqueue() and .dispatch() are overridden for simple global
+	 *    FIFO scheduling.
+	 *
+	 * b. balance_scx() never sets %SCX_TASK_BAL_KEEP as the slice value
+	 *    can't be trusted. Whenever a tick triggers, the running task is
+	 *    rotated to the tail of the queue with core_sched_at touched.
+	 *
+	 * c. pick_next_task() suppresses zero slice warning.
+	 *
+	 * d. scx_prio_less() reverts to the default core_sched_at order.
+	 */
+	scx_ops.enqueue = scx_ops_fallback_enqueue;
+	scx_ops.dispatch = scx_ops_fallback_dispatch;
+
+	spin_lock_irq(&scx_tasks_lock);
+	scx_task_iter_init(&sti);
+	while ((p = scx_task_iter_next_filtered_locked(&sti))) {
+		if (READ_ONCE(p->__state) != TASK_DEAD) {
+			SCHED_CHANGE_BLOCK(task_rq(p), p,
+					   DEQUEUE_SAVE | DEQUEUE_MOVE) {
+				/* cycling deq/enq is enough, see above */
+			}
+		}
+	}
+	scx_task_iter_exit(&sti);
+	spin_unlock_irq(&scx_tasks_lock);
+
 	/* kick all CPUs to restore ticks */
 	for_each_possible_cpu(cpu)
 		resched_cpu(cpu);
 
+forward_progress_guaranteed:
+	/*
+	 * Here, every runnable task is guaranteed to make forward progress and
+	 * we can safely use blocking synchronization constructs. Actually
+	 * disable ops.
+	 */
+	mutex_lock(&scx_ops_enable_mutex);
+
+	static_branch_disable(&__scx_switched_all);
+	WRITE_ONCE(scx_switching_all, false);
+
 	/* avoid racing against fork and cgroup changes */
 	cpus_read_lock();
 	percpu_down_write(&scx_fork_rwsem);
+	scx_cgroup_lock();
 
-	scx_switch_log(SCX_RQ_SWITCH_BEGIN, 0, 0, "");
 	spin_lock_irq(&scx_tasks_lock);
-	atomic_set(&__scx_ops_enabled, false);
 	scx_task_iter_init(&sti);
 	while ((p = scx_task_iter_next_filtered_locked(&sti))) {
 		const struct sched_class *old_class = p->sched_class;
@@ -3549,25 +2682,49 @@ static void scx_ops_disable_workfn(struct kthread_work *work)
 	}
 	scx_task_iter_exit(&sti);
 	spin_unlock_irq(&scx_tasks_lock);
-	scx_switch_log(SCX_RQ_SWITCH_DONE, 0, 0, "");
 
-	atomic_set(&non_ext_task, true);
 	/* no task is on scx, turn off all the switches and flush in-progress calls */
+	static_branch_disable_cpuslocked(&__scx_ops_enabled);
+	for (i = 0; i < SCX_NR_ONLINE_OPS; i++)
+		static_branch_disable_cpuslocked(&scx_has_op[i]);
+	static_branch_disable_cpuslocked(&scx_ops_enq_last);
+	static_branch_disable_cpuslocked(&scx_ops_enq_exiting);
 	static_branch_disable_cpuslocked(&scx_ops_cpu_preempt);
+	static_branch_disable_cpuslocked(&scx_builtin_idle_enabled);
 	synchronize_rcu();
 
+	scx_cgroup_exit();
+
+	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
 	cpus_read_unlock();
 
-	update_scx_enable(false);
+	if (ei->type >= SCX_EXIT_ERROR) {
+		printk(KERN_ERR "sched_ext: BPF scheduler \"%s\" errored, disabling\n", scx_ops.name);
+
+		if (ei->msg[0] == '\0')
+			printk(KERN_ERR "sched_ext: %s\n", ei->reason);
+		else
+			printk(KERN_ERR "sched_ext: %s (%s)\n", ei->reason, ei->msg);
+
+		stack_trace_print(ei->bt, ei->bt_len, 2);
+	}
+
+	if (scx_ops.exit)
+		SCX_CALL_OP(SCX_KF_UNLOCKED, exit, ei);
+
+	memset(&scx_ops, 0, sizeof(scx_ops));
+
+	free_percpu(scx_dsp_buf);
+	scx_dsp_buf = NULL;
+	scx_dsp_max_batch = 0;
 
 	mutex_unlock(&scx_ops_enable_mutex);
 
 	WARN_ON_ONCE(scx_ops_set_enable_state(SCX_OPS_DISABLED) !=
 		     SCX_OPS_DISABLING);
-	scx_switch_log(SCX_DISABLED, 1, 0, "");
-	scheduler_switch_done(false);
-	reenable_cpuhp();
+
+	scx_cgroup_config_knobs();
 }
 
 static DEFINE_KTHREAD_WORK(scx_ops_disable_work, scx_ops_disable_workfn);
@@ -3584,82 +2741,63 @@ static void schedule_scx_ops_disable_work(void)
 		kthread_queue_work(helper, &scx_ops_disable_work);
 }
 
-static void scx_ops_disable(void)
+static void scx_ops_disable(enum scx_exit_type type)
+{
+	int none = SCX_EXIT_NONE;
+
+	if (WARN_ON_ONCE(type == SCX_EXIT_NONE || type == SCX_EXIT_DONE))
+		type = SCX_EXIT_ERROR;
+
+	atomic_try_cmpxchg(&scx_exit_type, &none, type);
+
+	schedule_scx_ops_disable_work();
+}
+
+static void scx_ops_error_irq_workfn(struct irq_work *irq_work)
 {
 	schedule_scx_ops_disable_work();
 }
 
-/* ext_ctrl may sleep, must not called in atomic env. */
-static void scx_err_exit_workfn(struct work_struct *work)
+static DEFINE_IRQ_WORK(scx_ops_error_irq_work, scx_ops_error_irq_workfn);
+
+__printf(2, 3) void scx_ops_error_type(enum scx_exit_type type,
+				       const char *fmt, ...)
 {
-	int cpu;
-	struct cpufreq_policy *policy;
+	struct scx_exit_info *ei = &scx_exit_info;
+	int none = SCX_EXIT_NONE;
+	va_list args;
 
-	ext_ctrl(false);
+	if (!atomic_try_cmpxchg(&scx_exit_type, &none, type))
+		return;
 
-	for_each_present_cpu(cpu) {
-		policy = cpufreq_cpu_get(cpu);
-		if (cpu != policy->cpu)
-			continue;
-        down_write(&policy->rwsem);
-		WARN_ON(store_scaling_governor(policy, saved_gov[cpu], strlen(saved_gov[cpu])) <= 0);
-        up_write(&policy->rwsem);
-		scx_info_trace("<heartbeat>:restore origin gov : %s\n", saved_gov[cpu]);
-		cpufreq_cpu_put(policy);
-	}
-	memset((char*)saved_gov, 0 , sizeof(saved_gov));
-}
+	ei->bt_len = stack_trace_save(ei->bt, ARRAY_SIZE(ei->bt), 1);
 
-void scx_ops_exit(void)
-{
-	queue_work(system_unbound_wq, &scx_err_exit_work);
+	va_start(args, fmt);
+	vscnprintf(ei->msg, ARRAY_SIZE(ei->msg), fmt, args);
+	va_end(args);
+
+	irq_work_queue(&scx_ops_error_irq_work);
 }
 
 static struct kthread_worker *scx_create_rt_helper(const char *name)
 {
 	struct kthread_worker *helper;
 
-	helper = kthread_create_worker(KTW_FREEZABLE, name);
+	helper = kthread_create_worker(0, name);
 	if (helper)
 		sched_set_fifo(helper->task);
 	return helper;
 }
 
-static inline void set_audio_thread_sched_prop(struct task_struct *p)
-{
-	struct cgroup_subsys_state *css;
-
-	if (likely(p->prio >= MAX_RT_PRIO))
-		return;
-
-	rcu_read_lock();
-	css = task_css(p, cpuset_cgrp_id);
-	if (!css) {
-		rcu_read_unlock();
-		return;
-	}
-	rcu_read_unlock();
-
-	if (!strcmp(css->cgroup->kn->name, "audio-app"))
-		sched_set_sched_prop(p, SCHED_PROP_DEADLINE_LEVEL1);
-
-	return;
-}
-
-static int scx_ops_enable(void *unused)
+static int scx_ops_enable(struct sched_ext_ops *ops)
 {
 	struct scx_task_iter sti;
 	struct task_struct *p;
-	int ret;
+	int i, ret;
 	int tcnt = 0;
 	unsigned long long start = 0;
+	unsigned long  long total_start = sched_clock();
 
-	if (!check_and_disable_cpuhp()) {
-		scx_switch_log(SCX_DISABLED, 0, 1, "cpu offline");
-		return -EBUSY;
-	}
-
-	scx_switch_log(SCX_SWITCH_PREP, 0, 1, "");
 	mutex_lock(&scx_ops_enable_mutex);
 
 	if (!scx_ops_helper) {
@@ -3676,11 +2814,19 @@ static int scx_ops_enable(void *unused)
 		goto err_unlock;
 	}
 
-	update_scx_enable(true);
+	//slim_walt_enable(true);
+
+	/*
+	 * Set scx_ops, transition to PREPPING and clear exit info to arm the
+	 * disable path. Failure triggers full disabling from here on.
+	 */
+	scx_ops = *ops;
 
 	WARN_ON_ONCE(scx_ops_set_enable_state(SCX_OPS_PREPPING) !=
 		     SCX_OPS_DISABLED);
 
+	memset(&scx_exit_info, 0, sizeof(scx_exit_info));
+	atomic_set(&scx_exit_type, SCX_EXIT_NONE);
 	scx_warned_zero_slice = false;
 
 	atomic64_set(&scx_nr_rejected, 0);
@@ -3691,7 +2837,38 @@ static int scx_ops_enable(void *unused)
 	 */
 	cpus_read_lock();
 
+	scx_switch_all_req = true;
+	if (scx_ops.init) {
+		ret = SCX_CALL_OP_RET(SCX_KF_INIT, init);
+		if (ret) {
+			ret = ops_sanitize_err("init", ret);
+			goto err_disable;
+		}
+
+		/*
+		 * Exit early if ops.init() triggered scx_bpf_error(). Not
+		 * strictly necessary as we'll fail transitioning into ENABLING
+		 * later but that'd be after calling ops.prep_enable() on all
+		 * tasks and with -EBUSY which isn't very intuitive. Let's exit
+		 * early with success so that the condition is notified through
+		 * ops.exit() like other scx_bpf_error() invocations.
+		 */
+		if (atomic_read(&scx_exit_type) != SCX_EXIT_NONE)
+			goto err_disable;
+	}
+
+	WARN_ON_ONCE(scx_dsp_buf);
+	scx_dsp_max_batch = ops->dispatch_max_batch ?: SCX_DSP_DFL_MAX_BATCH;
+	scx_dsp_buf = __alloc_percpu(sizeof(scx_dsp_buf[0]) * scx_dsp_max_batch,
+				     __alignof__(scx_dsp_buf[0]));
+	if (!scx_dsp_buf) {
+		ret = -ENOMEM;
+		goto err_disable;
+	}
+
 	scx_watchdog_timeout = SCX_WATCHDOG_MAX_TIMEOUT;
+	if (ops->timeout_ms)
+		scx_watchdog_timeout = msecs_to_jiffies(ops->timeout_ms);
 
 	scx_watchdog_timestamp = jiffies;
 	queue_delayed_work(system_unbound_wq, &scx_watchdog_work,
@@ -3702,8 +2879,26 @@ static int scx_ops_enable(void *unused)
 	 * floodgate so that they don't wander into the operations prematurely.
 	 */
 	percpu_down_write(&scx_fork_rwsem);
+	scx_cgroup_lock();
 
-	reset_idle_masks();
+	for (i = 0; i < SCX_NR_ONLINE_OPS; i++)
+		if (((void (**)(void))ops)[i])
+			static_branch_enable_cpuslocked(&scx_has_op[i]);
+
+	if (ops->flags & SCX_OPS_ENQ_LAST)
+		static_branch_enable_cpuslocked(&scx_ops_enq_last);
+
+	if (ops->flags & SCX_OPS_ENQ_EXITING)
+		static_branch_enable_cpuslocked(&scx_ops_enq_exiting);
+	if (scx_ops.cpu_acquire || scx_ops.cpu_release)
+		static_branch_enable_cpuslocked(&scx_ops_cpu_preempt);
+
+	if (!ops->update_idle || (ops->flags & SCX_OPS_KEEP_BUILTIN_IDLE)) {
+		reset_idle_masks();
+		static_branch_enable_cpuslocked(&scx_builtin_idle_enabled);
+	} else {
+		static_branch_disable_cpuslocked(&scx_builtin_idle_enabled);
+	}
 
 	/*
 	 * All cgroups should be initialized before letting in tasks. cgroup
@@ -3713,9 +2908,7 @@ static int scx_ops_enable(void *unused)
 	if (ret)
 		goto err_disable_unlock;
 
-
-	wait_for_completion_interruptible(&tick_sched_clock_completion);
-	atomic64_set(&scx_irq_work_lastq_ws, tick_sched_clock);
+	static_branch_enable_cpuslocked(&__scx_ops_enabled);
 
 	/*
 	 * Enable ops for every task. Fork is excluded by scx_fork_rwsem
@@ -3726,12 +2919,24 @@ static int scx_ops_enable(void *unused)
 	 */
 	spin_lock_irq(&scx_tasks_lock);
 
-	atomic_set(&non_ext_task, false);
-	atomic_set(&__scx_ops_enabled, true);
-
 	scx_task_iter_init(&sti);
 	while ((p = scx_task_iter_next_filtered(&sti))) {
-		scx_ops_prepare_task(p, task_group(p));
+		get_task_struct(p);
+		spin_unlock_irq(&scx_tasks_lock);
+
+		ret = scx_ops_prepare_task(p, task_group(p));
+		if (ret) {
+			put_task_struct(p);
+			spin_lock_irq(&scx_tasks_lock);
+			scx_task_iter_exit(&sti);
+			spin_unlock_irq(&scx_tasks_lock);
+			pr_err("sched_ext: ops.prep_enable() failed (%d) for %s[%d] while loading\n",
+			       ret, p->comm, p->pid);
+			goto err_disable_unlock;
+		}
+
+		put_task_struct(p);
+		spin_lock_irq(&scx_tasks_lock);
 	}
 	scx_task_iter_exit(&sti);
 
@@ -3748,8 +2953,6 @@ static int scx_ops_enable(void *unused)
 	 * enabled and need to be recovered.
 	 */
 	if (!scx_ops_tryset_enable_state(SCX_OPS_ENABLING, SCX_OPS_PREPPING)) {
-		atomic_set(&non_ext_task, true);
-		atomic_set(&__scx_ops_enabled, false);
 		preempt_enable();
 		spin_unlock_irq(&scx_tasks_lock);
 		ret = -EBUSY;
@@ -3761,8 +2964,9 @@ static int scx_ops_enable(void *unused)
 	 * transitions here are synchronized against sched_ext_free() through
 	 * scx_tasks_lock.
 	 */
+	WRITE_ONCE(scx_switching_all, scx_switch_all_req);
 	start = sched_clock();
-	scx_switch_log(SCX_RQ_SWITCH_BEGIN, 0, 1, "");
+
 	scx_task_iter_init(&sti);
 	while ((p = scx_task_iter_next_filtered_locked(&sti))) {
 		tcnt++;
@@ -3770,7 +2974,6 @@ static int scx_ops_enable(void *unused)
 			const struct sched_class *old_class = p->sched_class;
 			struct rq *rq = task_rq(p);
 
-			set_audio_thread_sched_prop(p);
 			update_rq_clock(rq);
 
 			SCHED_CHANGE_BLOCK(rq, p, DEQUEUE_SAVE | DEQUEUE_MOVE |
@@ -3784,11 +2987,12 @@ static int scx_ops_enable(void *unused)
 			scx_ops_disable_task(p);
 		}
 	}
+	printk("\n\n switch cnt = %d, duration = %llu, current cpu = %d \n\n", tcnt, sched_clock() - start, smp_processor_id());
 	scx_task_iter_exit(&sti);
 
 	spin_unlock_irq(&scx_tasks_lock);
-	scx_switch_log(SCX_RQ_SWITCH_DONE, 0, 1, "");
 	preempt_enable();
+	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
 
 	if (!scx_ops_tryset_enable_state(SCX_OPS_ENABLED, SCX_OPS_ENABLING)) {
@@ -3796,31 +3000,30 @@ static int scx_ops_enable(void *unused)
 		goto err_disable;
 	}
 
+	if (scx_switch_all_req)
+		static_branch_enable_cpuslocked(&__scx_switched_all);
+
 	cpus_read_unlock();
 	mutex_unlock(&scx_ops_enable_mutex);
-	scx_switch_log(SCX_ENABLED, 1, 1, "");
-	scheduler_switch_done(true);
+
+	scx_cgroup_config_knobs();
+	printk("\n total duration = %llu , current cpu = %d\n",  sched_clock() - total_start, smp_processor_id());
 
 	return 0;
 
 err_unlock:
-    update_scx_enable(false);
 	mutex_unlock(&scx_ops_enable_mutex);
-	scx_switch_log(SCX_DISABLED, 0, 1, "err_unlock");
-	scheduler_switch_done(false);
 	return ret;
 
 err_disable_unlock:
+	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
 err_disable:
 	cpus_read_unlock();
-    update_scx_enable(false);
 	mutex_unlock(&scx_ops_enable_mutex);
 	/* must be fully disabled before returning */
-	scx_ops_disable();
+	scx_ops_disable(SCX_EXIT_ERROR);
 	kthread_flush_work(&scx_ops_disable_work);
-	scx_switch_log(SCX_DISABLED, 0, 1, "err_disable");
-	scheduler_switch_done(false);
 	return ret;
 }
 
@@ -3836,7 +3039,11 @@ static const char *scx_ops_enable_state_str[] = {
 static int scx_debug_show(struct seq_file *m, void *v)
 {
 	mutex_lock(&scx_ops_enable_mutex);
-	seq_printf(m, "%-30s: %d\n", "enabled", scx_enabled());
+	seq_printf(m, "%-30s: %s\n", "ops", scx_ops.name);
+	seq_printf(m, "%-30s: %ld\n", "enabled", scx_enabled());
+	seq_printf(m, "%-30s: %d\n", "switching_all",
+		   READ_ONCE(scx_switching_all));
+	seq_printf(m, "%-30s: %ld\n", "switched_all", scx_switched_all());
 	seq_printf(m, "%-30s: %s\n", "enable_state",
 		   scx_ops_enable_state_str[scx_ops_enable_state()]);
 	seq_printf(m, "%-30s: %llu\n", "nr_rejected",
@@ -3858,240 +3065,212 @@ const struct file_operations sched_ext_fops = {
 };
 #endif
 
+/********************************************************************************
+ * bpf_struct_ops plumbing.
+ */
+#include <linux/bpf_verifier.h>
+#include <linux/bpf.h>
+#include <linux/btf.h>
+
+extern struct btf *btf_vmlinux;
+static const struct btf_type *task_struct_type;
+
+static bool bpf_scx_is_valid_access(int off, int size,
+				    enum bpf_access_type type,
+				    const struct bpf_prog *prog,
+				    struct bpf_insn_access_aux *info)
+{
+	if (off < 0 || off >= sizeof(__u64) * MAX_BPF_FUNC_ARGS)
+		return false;
+	if (type != BPF_READ)
+		return false;
+	if (off % size != 0)
+		return false;
+
+	return btf_ctx_access(off, size, type, prog, info);
+}
+
+static int bpf_scx_btf_struct_access(struct bpf_verifier_log *log,
+				 const struct btf *btf,
+				 const struct btf_type *t, int off, int size,
+				 enum bpf_access_type atype,
+				 u32 *next_btf_id, enum bpf_type_flag *flag)
+{
+	return 0;
+}
+
+static const struct bpf_func_proto *
+bpf_scx_get_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
+{
+	switch (func_id) {
+	case BPF_FUNC_task_storage_get:
+		return &bpf_task_storage_get_proto;
+	case BPF_FUNC_task_storage_delete:
+		return &bpf_task_storage_delete_proto;
+	default:
+		return bpf_base_func_proto(func_id);
+	}
+}
+
+const struct bpf_verifier_ops bpf_scx_verifier_ops = {
+	.get_func_proto = bpf_scx_get_func_proto,
+	.is_valid_access = bpf_scx_is_valid_access,
+	.btf_struct_access = bpf_scx_btf_struct_access,
+};
+
+static int bpf_scx_init_member(const struct btf_type *t,
+			       const struct btf_member *member,
+			       void *kdata, const void *udata)
+{
+	const struct sched_ext_ops *uops = udata;
+	struct sched_ext_ops *ops = kdata;
+	u32 moff = __btf_member_bit_offset(t, member) / 8;
+	int ret;
+
+	switch (moff) {
+	case offsetof(struct sched_ext_ops, dispatch_max_batch):
+		if (*(u32 *)(udata + moff) > INT_MAX)
+			return -E2BIG;
+		ops->dispatch_max_batch = *(u32 *)(udata + moff);
+		return 1;
+	case offsetof(struct sched_ext_ops, flags):
+		if (*(u64 *)(udata + moff) & ~SCX_OPS_ALL_FLAGS)
+			return -EINVAL;
+		ops->flags = *(u64 *)(udata + moff);
+		return 1;
+	case offsetof(struct sched_ext_ops, name):
+		ret = bpf_obj_name_cpy(ops->name, uops->name,
+				       sizeof(ops->name));
+		if (ret < 0)
+			return ret;
+		if (ret == 0)
+			return -EINVAL;
+		return 1;
+	case offsetof(struct sched_ext_ops, timeout_ms):
+		if (*(u32 *)(udata + moff) > SCX_WATCHDOG_MAX_TIMEOUT)
+			return -E2BIG;
+		ops->timeout_ms = *(u32 *)(udata + moff);
+		return 1;
+	}
+
+	return 0;
+}
+
+static int bpf_scx_check_member(const struct btf_type *t,
+				const struct btf_member *member)
+{
+	u32 moff = __btf_member_bit_offset(t, member) / 8;
+
+	switch (moff) {
+	case offsetof(struct sched_ext_ops, prep_enable):
+	case offsetof(struct sched_ext_ops, init):
+	case offsetof(struct sched_ext_ops, exit):
+		break;
+	default:
+		/* check prog->aux->sleepable int 6.2, but no prog param in 6.1 */
+		/* if (prog->aux->sleepable)
+			return -EINVAL; */
+		break;
+	}
+
+	return 0;
+}
 
 static int bpf_scx_reg(void *kdata)
 {
 	return scx_ops_enable(kdata);
 }
 
-static int bpf_scx_unreg(void *kdata)
+static void bpf_scx_unreg(void *kdata)
 {
-	scx_ops_disable();
+	scx_ops_disable(SCX_EXIT_UNREG);
 	kthread_flush_work(&scx_ops_disable_work);
+}
+
+static int bpf_scx_init(struct btf *btf)
+{
+	u32 type_id;
+
+	type_id = btf_find_by_name_kind(btf, "task_struct", BTF_KIND_STRUCT);
+	if (type_id < 0)
+		return -EINVAL;
+	task_struct_type = btf_type_by_id(btf, type_id);
+
 	return 0;
 }
 
-/*
- * MUST load ext module before enable ext scheduler
- * load track & ext gover implemented in ext module
- */
-int ext_ctrl(bool enable)
+/* "extern" to avoid sparse warning, only used in this file */
+extern struct bpf_struct_ops bpf_sched_ext_ops;
+
+struct bpf_struct_ops bpf_sched_ext_ops = {
+	.verifier_ops = &bpf_scx_verifier_ops,
+	.reg = bpf_scx_reg,
+	.unreg = bpf_scx_unreg,
+	.check_member = bpf_scx_check_member,
+	.init_member = bpf_scx_init_member,
+	.init = bpf_scx_init,
+	.name = "sched_ext_ops",
+};
+
+static void sysrq_handle_sched_ext_reset(int key)
 {
-
-	if (!atomic_read(&ext_module_loaded)) {
-		scx_switch_log(scx_enabled() ? SCX_ENABLED : SCX_DISABLED,
-					0, enable, "ext module unloaded\n");
-		return -EINVAL;
-	}
-
-	if (enable && (scx_ops_enable_state() == SCX_OPS_ENABLED
-			|| scx_ops_enable_state() == SCX_OPS_ENABLING
-			|| scx_ops_enable_state() == SCX_OPS_PREPPING)) {
-		/* Executing or completed, no need to repeat. */
-		scx_switch_log(scx_enabled() ? SCX_ENABLED : SCX_DISABLED,
-					0, enable, "already enabled(ing)\n");
-		scx_err(ALREADY_ENABLED, "ext already in enable state, exit!\n");
-		return -EBUSY;
-	}
-	if (!enable && (scx_ops_enable_state() == SCX_OPS_DISABLING ||
-			scx_ops_enable_state() == SCX_OPS_DISABLED)) {
-		/* Executing or completed, no need to repeat. */
-		scx_switch_log(scx_enabled() ? SCX_ENABLED : SCX_DISABLED,
-					0, enable, "already disabled(ing)\n");
-		scx_err(ALREADY_DISABLED, "ext already in disable state, exit!\n");
-		return -EBUSY;
-	}
-
-	if (enable)
-		return bpf_scx_reg(NULL);
+	if (scx_ops_helper)
+		scx_ops_disable(SCX_EXIT_SYSRQ);
 	else
-		return bpf_scx_unreg(NULL);
+		pr_info("sched_ext: BPF scheduler not yet used\n");
 }
 
-void set_cpu_isomask(int cpu, cpumask_var_t *mask)
-{
-	cpumask_clear_cpu(cpu, iso_masks.ex_free);
-	cpumask_clear_cpu(cpu, iso_masks.exclusive);
-	cpumask_clear_cpu(cpu, iso_masks.partial);
-	cpumask_clear_cpu(cpu, iso_masks.big);
-	cpumask_clear_cpu(cpu, iso_masks.little);
-	cpumask_set_cpu(cpu, *mask);
-}
+static const struct sysrq_key_op sysrq_sched_ext_reset_op = {
+	.handler	= sysrq_handle_sched_ext_reset,
+	.help_msg	= "reset-sched-ext(S)",
+	.action_msg	= "Disable sched_ext and revert all tasks to CFS",
+	.enable_mask	= SYSRQ_ENABLE_RTNICE,
+};
 
-void set_cpu_cluster(unsigned long cpu_cluster)
+static void kick_cpus_irq_workfn(struct irq_work *irq_work)
 {
+	struct rq *this_rq = this_rq();
+	u64 *pseqs = this_cpu_ptr(scx_kick_cpus_pnt_seqs);
+	int this_cpu = cpu_of(this_rq);
 	int cpu;
 
-	for_each_present_cpu(cpu) {
-		int pos = 1 << cpu;
+	for_each_cpu(cpu, this_rq->scx->cpus_to_kick) {
+		struct rq *rq = cpu_rq(cpu);
+		unsigned long flags;
 
-		if ((pos & cpu_cluster) != 0) {
-			set_cpu_isomask(cpu, &(iso_masks.ex_free));
-			continue;
-		} else
-			pos = pos << 8;
-		if ((pos & cpu_cluster) != 0) {
-			set_cpu_isomask(cpu, &(iso_masks.exclusive));
-			continue;
-		} else
-			pos = pos << 8;
-		if ((pos & cpu_cluster) != 0) {
-			set_cpu_isomask(cpu, &(iso_masks.partial));
-			continue;
-		} else
-			pos = pos << 8;
-		if ((pos & cpu_cluster) != 0) {
-			set_cpu_isomask(cpu, &(iso_masks.big));
-			continue;
-		} else
-			pos = pos << 8;
-		if ((pos & cpu_cluster) != 0)
-			set_cpu_isomask(cpu, &(iso_masks.little));
-	}
-}
+		raw_spin_rq_lock_irqsave(rq, flags);
 
-static void get_hmbird_snapshot(struct panic_snapshot_t *p)
-{
-	struct scx_dispatch_q *dsq;
-	struct rq *rq;
-	int cpu, i;
-
-	for_each_possible_cpu(cpu) {
-		rq = cpu_rq(cpu);
-		p->rq_nr[cpu] = rq->nr_running;
-		p->scxrq_nr[cpu] = rq->scx->nr_running;
-	}
-
-	for (i = 0; i < MAX_GLOBAL_DSQS; i++) {
-		struct sched_ext_entity *entity;
-
-		dsq = &gdsqs[i];
-		raw_spin_lock(&dsq->lock);
-		if (list_empty(&dsq->fifo)) {
-			raw_spin_unlock(&dsq->lock);
-			continue;
+		if (cpu_online(cpu) || cpu == this_cpu) {
+			if (cpumask_test_cpu(cpu, this_rq->scx->cpus_to_preempt) &&
+			    rq->curr->sched_class == &ext_sched_class)
+				rq->curr->scx->slice = 0;
+			pseqs[cpu] = rq->scx->pnt_seq;
+			resched_curr(rq);
+		} else {
+			cpumask_clear_cpu(cpu, this_rq->scx->cpus_to_wait);
 		}
 
-		entity = list_first_entry(&dsq->fifo, struct sched_ext_entity, dsq_node.fifo);
-		if (!entity) {
-			raw_spin_unlock(&dsq->lock);
-			continue;
-		}
-		p->runnable_at[i] = entity->runnable_at;
-		raw_spin_unlock(&dsq->lock);
-
+		raw_spin_rq_unlock_irqrestore(rq, flags);
 	}
 
-	p->snap_misc.scx_enabled = scx_enabled();
-	p->snap_misc.curr_ss = curr_ss;
-	p->snap_misc.scx_ops_enable_state_var = (u64)scx_ops_enable_state();
-	p->snap_misc.non_ext_task = atomic_read(&non_ext_task);
-	p->snap_misc.parctrl_high_ratio = parctrl_high_ratio;
-	p->snap_misc.parctrl_low_ratio = parctrl_low_ratio;
-	p->snap_misc.parctrl_high_ratio_l = parctrl_high_ratio_l;
-	p->snap_misc.parctrl_low_ratio_l = parctrl_low_ratio_l;
-	p->snap_misc.isoctrl_high_ratio = isoctrl_high_ratio;
-	p->snap_misc.isoctrl_low_ratio = isoctrl_low_ratio;
-	p->snap_misc.misfit_ds = misfit_ds;
-	p->snap_misc.partial_enable = partial_enable;
-	p->snap_misc.iso_free_rescue = iso_free_rescue;
-	p->snap_misc.isolate_ctrl = isolate_ctrl;
-	p->snap_misc.snap_jiffies = jiffies;
-	p->snap_misc.snap_time = local_clock();
+	for_each_cpu_andnot(cpu, this_rq->scx->cpus_to_wait,
+			    cpumask_of(this_cpu)) {
+		/*
+		 * Pairs with smp_store_release() issued by this CPU in
+		 * scx_notify_pick_next_task() on the resched path.
+		 *
+		 * We busy-wait here to guarantee that no other task can be
+		 * scheduled on our core before the target CPU has entered the
+		 * resched path.
+		 */
+		while (smp_load_acquire(&cpu_rq(cpu)->scx->pnt_seq) == pseqs[cpu])
+			cpu_relax();
+	}
+
+	cpumask_clear(this_rq->scx->cpus_to_kick);
+	cpumask_clear(this_rq->scx->cpus_to_preempt);
+	cpumask_clear(this_rq->scx->cpus_to_wait);
 }
-
-// MTK minidump begin
-static void init_desc_meta(struct meta_desc_t *m, char *str, u64 d1, u64 d2, u64 d3)
-{
-	strncpy(m->desc_str, str, DESC_STR_LEN);
-	m->len = d1 * d2 * d3;
-	m->parse[0] = d1;
-	m->parse[1] = d2;
-	m->parse[2] = d3;
-}
-
-static void init_desc_metas(struct md_info_t *m)
-{
-	init_desc_meta(&m->kern_dump.sw_rec_meta, "switch record :",
-			1, MAX_SWITCHS, SWITCH_ITEMS);
-
-	init_desc_meta(&m->kern_dump.sw_idx_meta, "switch idx :", 1, 1, 1);
-
-	init_desc_meta(&m->kern_dump.excep_rec_meta,
-			"excep record :", 1, MAX_EXCEP_ID, MAX_EXCEPS);
-
-	init_desc_meta(&m->kern_dump.excep_idx_meta,
-			"excep idx :", 1, 1, MAX_EXCEP_ID);
-
-	init_desc_meta(&m->kern_dump.snap.runnable_at_meta,
-			"each dsq runnable at :", 1, 1, MAX_GLOBAL_DSQS);
-
-	init_desc_meta(&m->kern_dump.snap.rq_nr_meta,
-			"rq runnable task nr:", 1, 1, NR_CPUS);
-
-	init_desc_meta(&m->kern_dump.snap.scxrq_nr_meta,
-			"scxrq runnable task nr :", 1, 1, NR_CPUS);
-
-	init_desc_meta(&m->kern_dump.snap.snap_misc_meta,
-			"misc snap params :", 1, 1, SNAP_ITEMS);
-}
-
-static void init_md_meta(struct md_info_t *m)
-{
-	m->meta.desc_meta_len = sizeof(struct meta_desc_t) / sizeof(u64);
-	m->meta.desc_str_len = DESC_STR_LEN / sizeof(u64);
-	m->meta.unit_size = sizeof(u64);
-	m->meta.switchs = MAX_SWITCHS;
-	m->meta.exceps = MAX_EXCEPS;
-	m->meta.global_dsqs = MAX_GLOBAL_DSQS;
-	m->meta.parse_dimens = PARSE_DIMENS;
-	m->meta.nr_cpus = NR_CPUS;
-	m->meta.real_cpus = nr_cpu_ids;
-	m->meta.self_len = sizeof(struct md_meta_t) / sizeof(u64);
-	m->meta.nr_meta_desc = 8;
-	m->meta.dump_real_size = sizeof(struct md_info_t) / sizeof(u64);
-
-	init_desc_metas(m);
-}
-
-#define MINIDUMP_DFL_SIZE	(4 * 1024)
-
-struct notifier_block hmbird_panic_blk;
-static int hmbird_panic_handler(struct notifier_block *this,
-					unsigned long event, void *ptr)
-{
-	if (!md_info)
-		return NOTIFY_DONE;
-
-	get_hmbird_snapshot(&md_info->kern_dump.snap);
-
-	return NOTIFY_DONE;
-}
-
-static void panic_blk_init(void)
-{
-	int dump_size = max_t(u32, sizeof(struct md_info_t), MINIDUMP_DFL_SIZE);
-	md_info = kzalloc(dump_size, GFP_KERNEL);
-	if (!md_info)
-		return;
-	init_md_meta(md_info);
-
-	hmbird_panic_blk.notifier_call = hmbird_panic_handler;
-	/* make sure to execute before minidump */
-	hmbird_panic_blk.priority = INT_MAX;
-	atomic_notifier_chain_register(&panic_notifier_list, &hmbird_panic_blk);
-
-	scx_debug("register minidump.\n");
-}
-
-void scx_get_md_info(unsigned long *vaddr, unsigned long *size)
-{
-	*vaddr = (unsigned long)md_info;
-	*size = sizeof(struct md_info_t);
-	return;
-}
-EXPORT_SYMBOL_GPL(scx_get_md_info);
-// MTK minidump end
 
 void __init init_sched_ext_class(void)
 {
@@ -4104,61 +3283,757 @@ void __init init_sched_ext_class(void)
 	 * through the generated vmlinux.h.
 	 */
 	WRITE_ONCE(v, SCX_WAKE_EXEC | SCX_ENQ_WAKEUP | SCX_DEQ_SLEEP |
-		   SCX_KICK_PREEMPT);
+		   SCX_TG_ONLINE | SCX_KICK_PREEMPT);
 
 	init_dsq(&scx_dsq_global, SCX_DSQ_GLOBAL);
-	init_dsq_at_boot();
-	init_isolate_cpus();
-	hb_timer_init();
 #ifdef CONFIG_SMP
-	WARN_ON(!alloc_cpumask_var(&idle_masks.cpu, GFP_KERNEL));
-	WARN_ON(!alloc_cpumask_var(&idle_masks.smt, GFP_KERNEL));
+	BUG_ON(!alloc_cpumask_var(&idle_masks.cpu, GFP_KERNEL));
+	BUG_ON(!alloc_cpumask_var(&idle_masks.smt, GFP_KERNEL));
 #endif
-
-	/*
-	 * we can't static init init_task's scx struct, init here.
-	 * init_task->scx would not use during boot.
-	 */
-	init_task.scx = kmalloc(sizeof(struct sched_ext_entity), GFP_KERNEL);
-	if (init_task.scx) {
-		INIT_LIST_HEAD(&init_task.scx->dsq_node.fifo);
-		INIT_LIST_HEAD(&init_task.scx->watchdog_node);
-		init_task.scx->sticky_cpu = -1;
-		init_task.scx->holding_cpu = -1;
-		atomic64_set(&init_task.scx->ops_state, 0);
-		init_task.scx->runnable_at = jiffies;
-		init_task.scx->slice = SCX_SLICE_DFL;
-		init_task.scx->task = &init_task;
-		init_task.scx->sched_class = &ext_sched_class;
-		sched_set_sched_prop(&init_task, 0);
-	} else {
-		scx_err(INIT_TASK_FAIL, "<fatal>:alloc init_task.scx failed!!!\n");
-	}
+	scx_kick_cpus_pnt_seqs =
+		__alloc_percpu(sizeof(scx_kick_cpus_pnt_seqs[0]) *
+			       num_possible_cpus(),
+			       __alignof__(scx_kick_cpus_pnt_seqs[0]));
+	BUG_ON(!scx_kick_cpus_pnt_seqs);
 
 	for_each_possible_cpu(cpu) {
 		struct rq *rq = cpu_rq(cpu);
 
-		/*
-		 * exec during boot phase, no need to care about alloc faild.
-		 * lifecycle same to rq, no need to free.
-		 */
 		rq->scx = kmalloc(sizeof(struct scx_rq), GFP_KERNEL);
 		if (rq->scx)
 			rq->scx->rq = rq;
 		else
-			scx_err(ALLOC_RQSCX_FAIL, "<fatal>:alloc rq->scx failed!!!\n");
-
+			pr_err("fatal error : alloc rq->scx failed!!!\n");
 
 		init_dsq(&rq->scx->local_dsq, SCX_DSQ_LOCAL);
 		INIT_LIST_HEAD(&rq->scx->watchdog_list);
 
-		WARN_ON(!zalloc_cpumask_var(&rq->scx->cpus_to_kick, GFP_KERNEL));
-		WARN_ON(!zalloc_cpumask_var(&rq->scx->cpus_to_preempt, GFP_KERNEL));
-		WARN_ON(!zalloc_cpumask_var(&rq->scx->cpus_to_wait, GFP_KERNEL));
+		BUG_ON(!zalloc_cpumask_var(&rq->scx->cpus_to_kick, GFP_KERNEL));
+		BUG_ON(!zalloc_cpumask_var(&rq->scx->cpus_to_preempt, GFP_KERNEL));
+		BUG_ON(!zalloc_cpumask_var(&rq->scx->cpus_to_wait, GFP_KERNEL));
+		init_irq_work(&rq->scx->kick_cpus_irq_work, kick_cpus_irq_workfn);
 	}
 
+	register_sysrq_key('S', &sysrq_sched_ext_reset_op);
 	INIT_DELAYED_WORK(&scx_watchdog_work, scx_watchdog_workfn);
-	INIT_WORK(&scx_err_exit_work, scx_err_exit_workfn);
-	panic_blk_init();
+	scx_cgroup_config_knobs();
 }
 
+
+/********************************************************************************
+ * Helpers that can be called from the BPF scheduler.
+ */
+#include <linux/btf_ids.h>
+
+/* Disables missing prototype warnings for kfuncs */
+__diag_push();
+__diag_ignore_all("-Wmissing-prototypes",
+		  "Global functions as their definitions will be in vmlinux BTF");
+
+/**
+ * scx_bpf_switch_all - Switch all tasks into SCX
+ * @into_scx: switch direction
+ *
+ * If @into_scx is %true, all existing and future non-dl/rt tasks are switched
+ * to SCX. If %false, only tasks which have %SCHED_EXT explicitly set are put on
+ * SCX. The actual switching is asynchronous. Can be called from ops.init().
+ */
+void scx_bpf_switch_all(void)
+{
+	if (!scx_kf_allowed(SCX_KF_INIT))
+		return;
+
+	scx_switch_all_req = true;
+}
+
+BTF_SET8_START(scx_kfunc_ids_init)
+BTF_ID_FLAGS(func, scx_bpf_switch_all)
+BTF_SET8_END(scx_kfunc_ids_init)
+
+static const struct btf_kfunc_id_set scx_kfunc_set_init = {
+	.owner			= THIS_MODULE,
+	.set			= &scx_kfunc_ids_init,
+};
+
+/**
+ * scx_bpf_create_dsq - Create a custom DSQ
+ * @dsq_id: DSQ to create
+ * @node: NUMA node to allocate from
+ *
+ * Create a custom DSQ identified by @dsq_id. Can be called from ops.init(),
+ * ops.prep_enable(), ops.cgroup_init() and ops.cgroup_prep_move().
+ */
+s32 scx_bpf_create_dsq(u64 dsq_id, s32 node)
+{
+	if (!scx_kf_allowed(SCX_KF_INIT))
+		return -EINVAL;
+
+	if (unlikely(node >= (int)nr_node_ids ||
+		     (node < 0 && node != NUMA_NO_NODE)))
+		return -EINVAL;
+	return PTR_ERR_OR_ZERO(create_dsq(dsq_id, node));
+}
+
+BTF_SET8_START(scx_kfunc_ids_sleepable)
+BTF_ID_FLAGS(func, scx_bpf_create_dsq)
+BTF_SET8_END(scx_kfunc_ids_sleepable)
+
+static const struct btf_kfunc_id_set scx_kfunc_set_sleepable = {
+	.owner			= THIS_MODULE,
+	.set			= &scx_kfunc_ids_sleepable,
+};
+
+static bool scx_dispatch_preamble(struct task_struct *p, u64 enq_flags)
+{
+	if (!scx_kf_allowed(SCX_KF_ENQUEUE | SCX_KF_DISPATCH))
+		return false;
+
+	lockdep_assert_irqs_disabled();
+
+	if (unlikely(!p)) {
+		scx_ops_error("called with NULL task");
+		return false;
+	}
+
+	if (unlikely(enq_flags & __SCX_ENQ_INTERNAL_MASK)) {
+		scx_ops_error("invalid enq_flags 0x%llx", enq_flags);
+		return false;
+	}
+
+	return true;
+}
+
+static void scx_dispatch_commit(struct task_struct *p, u64 dsq_id, u64 enq_flags)
+{
+	struct task_struct *ddsp_task;
+	int idx;
+
+	ddsp_task = __this_cpu_read(direct_dispatch_task);
+	if (ddsp_task) {
+		direct_dispatch(ddsp_task, p, dsq_id, enq_flags);
+		return;
+	}
+
+	idx = __this_cpu_read(scx_dsp_ctx.buf_cursor);
+	if (unlikely(idx >= scx_dsp_max_batch)) {
+		scx_ops_error("dispatch buffer overflow");
+		return;
+	}
+
+	this_cpu_ptr(scx_dsp_buf)[idx] = (struct scx_dsp_buf_ent){
+		.task = p,
+		.qseq = atomic64_read(&p->scx->ops_state) & SCX_OPSS_QSEQ_MASK,
+		.dsq_id = dsq_id,
+		.enq_flags = enq_flags,
+	};
+	__this_cpu_inc(scx_dsp_ctx.buf_cursor);
+}
+
+/**
+ * scx_bpf_dispatch - Dispatch a task into the FIFO queue of a DSQ
+ * @p: task_struct to dispatch
+ * @dsq_id: DSQ to dispatch to
+ * @slice: duration @p can run for in nsecs
+ * @enq_flags: SCX_ENQ_*
+ *
+ * Dispatch @p into the FIFO queue of the DSQ identified by @dsq_id. It is safe
+ * to call this function spuriously. Can be called from ops.enqueue() and
+ * ops.dispatch().
+ *
+ * When called from ops.enqueue(), it's for direct dispatch and @p must match
+ * the task being enqueued. Also, %SCX_DSQ_LOCAL_ON can't be used to target the
+ * local DSQ of a CPU other than the enqueueing one. Use ops.select_cpu() to be
+ * on the target CPU in the first place.
+ *
+ * When called from ops.dispatch(), there are no restrictions on @p or @dsq_id
+ * and this function can be called upto ops.dispatch_max_batch times to dispatch
+ * multiple tasks. scx_bpf_dispatch_nr_slots() returns the number of the
+ * remaining slots. scx_bpf_consume() flushes the batch and resets the counter.
+ *
+ * This function doesn't have any locking restrictions and may be called under
+ * BPF locks (in the future when BPF introduces more flexible locking).
+ *
+ * @p is allowed to run for @slice. The scheduling path is triggered on slice
+ * exhaustion. If zero, the current residual slice is maintained. If
+ * %SCX_SLICE_INF, @p never expires and the BPF scheduler must kick the CPU with
+ * scx_bpf_kick_cpu() to trigger scheduling.
+ */
+void scx_bpf_dispatch(struct task_struct *p, u64 dsq_id, u64 slice,
+		      u64 enq_flags)
+{
+	if (!scx_dispatch_preamble(p, enq_flags))
+		return;
+
+	if (slice)
+		p->scx->slice = slice;
+	else
+		p->scx->slice = p->scx->slice ?: 1;
+
+	scx_dispatch_commit(p, dsq_id, enq_flags);
+}
+
+/**
+ * scx_bpf_dispatch_vtime - Dispatch a task into the vtime priority queue of a DSQ
+ * @p: task_struct to dispatch
+ * @dsq_id: DSQ to dispatch to
+ * @slice: duration @p can run for in nsecs
+ * @vtime: @p's ordering inside the vtime-sorted queue of the target DSQ
+ * @enq_flags: SCX_ENQ_*
+ *
+ * Dispatch @p into the vtime priority queue of the DSQ identified by @dsq_id.
+ * Tasks queued into the priority queue are ordered by @vtime and always
+ * consumed after the tasks in the FIFO queue. All other aspects are identical
+ * to scx_bpf_dispatch().
+ *
+ * @vtime ordering is according to time_before64() which considers wrapping. A
+ * numerically larger vtime may indicate an earlier position in the ordering and
+ * vice-versa.
+ */
+void scx_bpf_dispatch_vtime(struct task_struct *p, u64 dsq_id, u64 slice,
+			    u64 vtime, u64 enq_flags)
+{
+	if (!scx_dispatch_preamble(p, enq_flags))
+		return;
+
+	if (slice)
+		p->scx->slice = slice;
+	else
+		p->scx->slice = p->scx->slice ?: 1;
+
+	p->scx->dsq_vtime = vtime;
+
+	scx_dispatch_commit(p, dsq_id, enq_flags | SCX_ENQ_DSQ_PRIQ);
+}
+
+BTF_SET8_START(scx_kfunc_ids_enqueue_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dispatch_vtime)
+BTF_SET8_END(scx_kfunc_ids_enqueue_dispatch)
+
+static const struct btf_kfunc_id_set scx_kfunc_set_enqueue_dispatch = {
+	.owner			= THIS_MODULE,
+	.set			= &scx_kfunc_ids_enqueue_dispatch,
+};
+
+/**
+ * scx_bpf_dispatch_nr_slots - Return the number of remaining dispatch slots
+ *
+ * Can only be called from ops.dispatch().
+ */
+u32 scx_bpf_dispatch_nr_slots(void)
+{
+	if (!scx_kf_allowed(SCX_KF_DISPATCH))
+		return 0;
+
+	return scx_dsp_max_batch - __this_cpu_read(scx_dsp_ctx.buf_cursor);
+}
+
+/**
+ * scx_bpf_consume - Transfer a task from a DSQ to the current CPU's local DSQ
+ * @dsq_id: DSQ to consume
+ *
+ * Consume a task from the non-local DSQ identified by @dsq_id and transfer it
+ * to the current CPU's local DSQ for execution. Can only be called from
+ * ops.dispatch().
+ *
+ * This function flushes the in-flight dispatches from scx_bpf_dispatch() before
+ * trying to consume the specified DSQ. It may also grab rq locks and thus can't
+ * be called under any BPF locks.
+ *
+ * Returns %true if a task has been consumed, %false if there isn't any task to
+ * consume.
+ */
+bool scx_bpf_consume(u64 dsq_id)
+{
+	struct scx_dsp_ctx *dspc = this_cpu_ptr(&scx_dsp_ctx);
+	struct scx_dispatch_q *dsq;
+
+	if (!scx_kf_allowed(SCX_KF_DISPATCH))
+		return false;
+
+	flush_dispatch_buf(dspc->rq, dspc->rf);
+
+	dsq = find_non_local_dsq(dsq_id);
+	if (unlikely(!dsq)) {
+		scx_ops_error("invalid DSQ ID 0x%016llx", dsq_id);
+		return false;
+	}
+
+	if (consume_dispatch_q(dspc->rq, dspc->rf, dsq)) {
+		/*
+		 * A successfully consumed task can be dequeued before it starts
+		 * running while the CPU is trying to migrate other dispatched
+		 * tasks. Bump nr_tasks to tell balance_scx() to retry on empty
+		 * local DSQ.
+		 */
+		dspc->nr_tasks++;
+		return true;
+	} else {
+		return false;
+	}
+}
+
+BTF_SET8_START(scx_kfunc_ids_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dispatch_nr_slots)
+BTF_ID_FLAGS(func, scx_bpf_consume)
+BTF_SET8_END(scx_kfunc_ids_dispatch)
+
+static const struct btf_kfunc_id_set scx_kfunc_set_dispatch = {
+	.owner			= THIS_MODULE,
+	.set			= &scx_kfunc_ids_dispatch,
+};
+
+/**
+ * scx_bpf_reenqueue_local - Re-enqueue tasks on a local DSQ
+ *
+ * Iterate over all of the tasks currently enqueued on the local DSQ of the
+ * caller's CPU, and re-enqueue them in the BPF scheduler. Returns the number of
+ * processed tasks. Can only be called from ops.cpu_release().
+ */
+u32 scx_bpf_reenqueue_local(void)
+{
+	u32 nr_enqueued, i;
+	struct rq *rq;
+	struct scx_rq *scx_rq;
+
+	if (!scx_kf_allowed(SCX_KF_CPU_RELEASE))
+		return 0;
+
+	rq = cpu_rq(smp_processor_id());
+	lockdep_assert_rq_held(rq);
+	scx_rq = rq->scx;
+
+	/*
+	 * Get the number of tasks on the local DSQ before iterating over it to
+	 * pull off tasks. The enqueue callback below can signal that it wants
+	 * the task to stay on the local DSQ, and we want to prevent the BPF
+	 * scheduler from causing us to loop indefinitely.
+	 */
+	nr_enqueued = scx_rq->local_dsq.nr;
+	for (i = 0; i < nr_enqueued; i++) {
+		struct task_struct *p;
+
+		p = first_local_task(rq);
+		WARN_ON_ONCE(atomic64_read(&p->scx->ops_state) != SCX_OPSS_NONE);
+		WARN_ON_ONCE(!(p->scx->flags & SCX_TASK_QUEUED));
+		WARN_ON_ONCE(p->scx->holding_cpu != -1);
+		dispatch_dequeue(scx_rq, p);
+		do_enqueue_task(rq, p, SCX_ENQ_REENQ, -1);
+	}
+
+	return nr_enqueued;
+}
+
+BTF_SET8_START(scx_kfunc_ids_cpu_release)
+BTF_ID_FLAGS(func, scx_bpf_reenqueue_local)
+BTF_SET8_END(scx_kfunc_ids_cpu_release)
+
+static const struct btf_kfunc_id_set scx_kfunc_set_cpu_release = {
+	.owner			= THIS_MODULE,
+	.set			= &scx_kfunc_ids_cpu_release,
+};
+
+/**
+ * scx_bpf_kick_cpu - Trigger reschedule on a CPU
+ * @cpu: cpu to kick
+ * @flags: SCX_KICK_* flags
+ *
+ * Kick @cpu into rescheduling. This can be used to wake up an idle CPU or
+ * trigger rescheduling on a busy CPU. This can be called from any online
+ * scx_ops operation and the actual kicking is performed asynchronously through
+ * an irq work.
+ */
+void scx_bpf_kick_cpu(s32 cpu, u64 flags)
+{
+	struct rq *rq;
+
+	if (!ops_cpu_valid(cpu)) {
+		scx_ops_error("invalid cpu %d", cpu);
+		return;
+	}
+
+	preempt_disable();
+	rq = this_rq();
+
+	/*
+	 * Actual kicking is bounced to kick_cpus_irq_workfn() to avoid nesting
+	 * rq locks. We can probably be smarter and avoid bouncing if called
+	 * from ops which don't hold a rq lock.
+	 */
+	cpumask_set_cpu(cpu, rq->scx->cpus_to_kick);
+	if (flags & SCX_KICK_PREEMPT)
+		cpumask_set_cpu(cpu, rq->scx->cpus_to_preempt);
+	if (flags & SCX_KICK_WAIT)
+		cpumask_set_cpu(cpu, rq->scx->cpus_to_wait);
+
+	irq_work_queue(&rq->scx->kick_cpus_irq_work);
+	preempt_enable();
+}
+
+/**
+ * scx_bpf_dsq_nr_queued - Return the number of queued tasks
+ * @dsq_id: id of the DSQ
+ *
+ * Return the number of tasks in the DSQ matching @dsq_id. If not found,
+ * -%ENOENT is returned. Can be called from any non-sleepable online scx_ops
+ * operations.
+ */
+s32 scx_bpf_dsq_nr_queued(u64 dsq_id)
+{
+	struct scx_dispatch_q *dsq;
+
+	lockdep_assert(rcu_read_lock_any_held());
+
+	if (dsq_id == SCX_DSQ_LOCAL) {
+		return this_rq()->scx->local_dsq.nr;
+	} else if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
+		s32 cpu = dsq_id & SCX_DSQ_LOCAL_CPU_MASK;
+
+		if (ops_cpu_valid(cpu))
+			return cpu_rq(cpu)->scx->local_dsq.nr;
+	} else {
+		dsq = find_non_local_dsq(dsq_id);
+		if (dsq)
+			return dsq->nr;
+	}
+	return -ENOENT;
+}
+
+/**
+ * scx_bpf_test_and_clear_cpu_idle - Test and clear @cpu's idle state
+ * @cpu: cpu to test and clear idle for
+ *
+ * Returns %true if @cpu was idle and its idle state was successfully cleared.
+ * %false otherwise.
+ *
+ * Unavailable if ops.update_idle() is implemented and
+ * %SCX_OPS_KEEP_BUILTIN_IDLE is not set.
+ */
+bool scx_bpf_test_and_clear_cpu_idle(s32 cpu)
+{
+	if (!static_branch_likely(&scx_builtin_idle_enabled)) {
+		scx_ops_error("built-in idle tracking is disabled");
+		return false;
+	}
+
+	if (ops_cpu_valid(cpu))
+		return test_and_clear_cpu_idle(cpu);
+	else
+		return false;
+}
+
+/**
+ * scx_bpf_pick_idle_cpu - Pick and claim an idle cpu
+ * @cpus_allowed: Allowed cpumask
+ *
+ * Pick and claim an idle cpu which is also in @cpus_allowed. Returns the picked
+ * idle cpu number on success. -%EBUSY if no matching cpu was found.
+ *
+ * Unavailable if ops.update_idle() is implemented and
+ * %SCX_OPS_KEEP_BUILTIN_IDLE is not set.
+ */
+s32 scx_bpf_pick_idle_cpu(const struct cpumask *cpus_allowed)
+{
+	if (!static_branch_likely(&scx_builtin_idle_enabled)) {
+		scx_ops_error("built-in idle tracking is disabled");
+		return -EBUSY;
+	}
+
+	return scx_pick_idle_cpu(cpus_allowed);
+}
+
+/**
+ * scx_bpf_get_idle_cpumask - Get a referenced kptr to the idle-tracking
+ * per-CPU cpumask.
+ *
+ * Returns NULL if idle tracking is not enabled, or running on a UP kernel.
+ */
+const struct cpumask *scx_bpf_get_idle_cpumask(void)
+{
+	if (!static_branch_likely(&scx_builtin_idle_enabled)) {
+		scx_ops_error("built-in idle tracking is disabled");
+		return cpu_none_mask;
+	}
+
+#ifdef CONFIG_SMP
+	return idle_masks.cpu;
+#else
+	return cpu_none_mask;
+#endif
+}
+
+/**
+ * scx_bpf_get_idle_smtmask - Get a referenced kptr to the idle-tracking,
+ * per-physical-core cpumask. Can be used to determine if an entire physical
+ * core is free.
+ *
+ * Returns NULL if idle tracking is not enabled, or running on a UP kernel.
+ */
+const struct cpumask *scx_bpf_get_idle_smtmask(void)
+{
+	if (!static_branch_likely(&scx_builtin_idle_enabled)) {
+		scx_ops_error("built-in idle tracking is disabled");
+		return cpu_none_mask;
+	}
+
+#ifdef CONFIG_SMP
+	return idle_masks.smt;
+#else
+	return cpu_none_mask;
+#endif
+}
+
+/**
+ * scx_bpf_put_idle_cpumask - Release a previously acquired referenced kptr to
+ * either the percpu, or SMT idle-tracking cpumask.
+ */
+void scx_bpf_put_idle_cpumask(const struct cpumask *idle_mask)
+{
+	/*
+	 * Empty function body because we aren't actually acquiring or
+	 * releasing a reference to a global idle cpumask, which is read-only
+	 * in the caller and is never released. The acquire / release semantics
+	 * here are just used to make the cpumask is a trusted pointer in the
+	 * caller.
+	 */
+}
+
+struct scx_bpf_error_bstr_bufs {
+	u64			data[MAX_BPRINTF_VARARGS];
+	char			msg[SCX_EXIT_MSG_LEN];
+};
+
+static DEFINE_PER_CPU(struct scx_bpf_error_bstr_bufs, scx_bpf_error_bstr_bufs);
+
+/**
+ * scx_bpf_error_bstr - Indicate fatal error
+ * @fmt: error message format string
+ * @data: format string parameters packaged using ___bpf_fill() macro
+ * @data__sz: @data len, must end in '__sz' for the verifier
+ *
+ * Indicate that the BPF scheduler encountered a fatal error and initiate ops
+ * disabling.
+ */
+void scx_bpf_error_bstr(char *fmt, unsigned long long *data, u32 data__sz)
+{
+	struct scx_bpf_error_bstr_bufs *bufs;
+	unsigned long flags;
+	struct bpf_bprintf_data args = {};
+	int ret;
+
+	local_irq_save(flags);
+	bufs = this_cpu_ptr(&scx_bpf_error_bstr_bufs);
+
+	if (data__sz % 8 || data__sz > MAX_BPRINTF_VARARGS * 8 ||
+	    (data__sz && !data)) {
+		scx_ops_error("invalid data=%p and data__sz=%u",
+			      (void *)data, data__sz);
+		goto out_restore;
+	}
+
+	ret = copy_from_kernel_nofault(bufs->data, data, data__sz);
+	if (ret) {
+		scx_ops_error("failed to read data fields (%d)", ret);
+		goto out_restore;
+	}
+
+	ret = bpf_bprintf_prepare(fmt, UINT_MAX, bufs->data, data__sz / 8, &args);
+	if (ret < 0) {
+		scx_ops_error("failed to format prepration (%d)", ret);
+		goto out_restore;
+	}
+
+	ret = bstr_printf(bufs->msg, sizeof(bufs->msg), fmt,
+			  args.bin_args);
+	bpf_bprintf_cleanup(&args);
+	if (ret < 0) {
+		scx_ops_error("scx_ops_error(\"%s\", %p, %u) failed to format",
+			      fmt, data, data__sz);
+		goto out_restore;
+	}
+
+	scx_ops_error_type(SCX_EXIT_ERROR_BPF, "%s", bufs->msg);
+out_restore:
+	local_irq_restore(flags);
+}
+
+/**
+ * scx_bpf_destroy_dsq - Destroy a custom DSQ
+ * @dsq_id: DSQ to destroy
+ *
+ * Destroy the custom DSQ identified by @dsq_id. Only DSQs created with
+ * scx_bpf_create_dsq() can be destroyed. The caller must ensure that the DSQ is
+ * empty and no further tasks are dispatched to it. Ignored if called on a DSQ
+ * which doesn't exist. Can be called from any online scx_ops operations.
+ */
+void scx_bpf_destroy_dsq(u64 dsq_id)
+{
+	destroy_dsq(dsq_id);
+}
+
+/**
+ * scx_bpf_task_running - Is task currently running?
+ * @p: task of interest
+ */
+bool scx_bpf_task_running(const struct task_struct *p)
+{
+	return task_rq(p)->curr == p;
+}
+
+/**
+ * scx_bpf_task_cpu - CPU a task is currently associated with
+ * @p: task of interest
+ */
+s32 scx_bpf_task_cpu(const struct task_struct *p)
+{
+	return task_cpu(p);
+}
+
+/**
+ * scx_bpf_task_cgroup - Return the sched cgroup of a task
+ * @p: task of interest
+ *
+ * @p->sched_task_group->css.cgroup represents the cgroup @p is associated with
+ * from the scheduler's POV. SCX operations should use this function to
+ * determine @p's current cgroup as, unlike following @p->cgroups,
+ * @p->sched_task_group is protected by @p's rq lock and thus atomic w.r.t. all
+ * rq-locked operations. Can be called on the parameter tasks of rq-locked
+ * operations. The restriction guarantees that @p's rq is locked by the caller.
+ */
+struct cgroup *scx_bpf_task_cgroup(struct task_struct *p)
+{
+	struct task_group *tg = p->sched_task_group;
+	struct cgroup *cgrp = &cgrp_dfl_root.cgrp;
+
+	if (!scx_kf_allowed_on_arg_tasks(__SCX_KF_RQ_LOCKED, p))
+		goto out;
+
+	/*
+	 * A task_group may either be a cgroup or an autogroup. In the latter
+	 * case, @tg->css.cgroup is %NULL. A task_group can't become the other
+	 * kind once created.
+	 */
+	if (tg && tg->css.cgroup)
+		cgrp = tg->css.cgroup;
+	else
+		cgrp = &cgrp_dfl_root.cgrp;
+out:
+	cgroup_get(cgrp);
+	return cgrp;
+}
+
+__bpf_kfunc struct cgroup *bpf_cgroup_acquire(struct cgroup *cgrp)
+{
+	return cgroup_tryget(cgrp) ? cgrp : NULL;
+}
+
+/**
+ * bpf_cgroup_release - Release the reference acquired on a cgroup.
+ * If this kfunc is invoked in an RCU read region, the cgroup is guaranteed to
+ * not be freed until the current grace period has ended, even if its refcount
+ * drops to 0.
+ * @cgrp: The cgroup on which a reference is being released.
+ */
+__bpf_kfunc void bpf_cgroup_release(struct cgroup *cgrp)
+{
+	cgroup_put(cgrp);
+}
+
+/**
+ * bpf_cgroup_ancestor - Perform a lookup on an entry in a cgroup's ancestor
+ * array. A cgroup returned by this kfunc which is not subsequently stored in a
+ * map, must be released by calling bpf_cgroup_release().
+ * @cgrp: The cgroup for which we're performing a lookup.
+ * @level: The level of ancestor to look up.
+ */
+__bpf_kfunc struct cgroup *bpf_cgroup_ancestor(struct cgroup *cgrp, int level)
+{
+	struct cgroup *ancestor;
+
+	if (level > cgrp->level || level < 0)
+		return NULL;
+
+	/* cgrp's refcnt could be 0 here, but ancestors can still be accessed */
+	ancestor = cgrp->ancestors[level];
+	if (!cgroup_tryget(ancestor))
+		return NULL;
+	return ancestor;
+}
+
+/**
+ * bpf_cgroup_from_id - Find a cgroup from its ID. A cgroup returned by this
+ * kfunc which is not subsequently stored in a map, must be released by calling
+ * bpf_cgroup_release().
+ * @cgid: cgroup id.
+ */
+__bpf_kfunc struct cgroup *bpf_cgroup_from_id(u64 cgid)
+{
+	struct cgroup *cgrp;
+
+	cgrp = cgroup_get_from_id(cgid);
+	if (IS_ERR(cgrp))
+		return NULL;
+	return cgrp;
+}
+
+BTF_SET8_START(scx_kfunc_ids_any)
+BTF_ID_FLAGS(func, scx_bpf_kick_cpu)
+BTF_ID_FLAGS(func, scx_bpf_dsq_nr_queued)
+BTF_ID_FLAGS(func, scx_bpf_test_and_clear_cpu_idle)
+BTF_ID_FLAGS(func, scx_bpf_pick_idle_cpu)
+BTF_ID_FLAGS(func, scx_bpf_get_idle_cpumask, KF_ACQUIRE)
+BTF_ID_FLAGS(func, scx_bpf_get_idle_smtmask, KF_ACQUIRE)
+BTF_ID_FLAGS(func, scx_bpf_put_idle_cpumask, KF_RELEASE)
+BTF_ID_FLAGS(func, scx_bpf_error_bstr, KF_TRUSTED_ARGS)
+BTF_ID_FLAGS(func, scx_bpf_destroy_dsq)
+BTF_ID_FLAGS(func, scx_bpf_task_running)
+BTF_ID_FLAGS(func, scx_bpf_task_cpu)
+BTF_ID_FLAGS(func, scx_bpf_task_cgroup, KF_ACQUIRE)
+BTF_ID_FLAGS(func, bpf_cgroup_acquire, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_cgroup_release, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_cgroup_ancestor, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_cgroup_from_id, KF_ACQUIRE | KF_RET_NULL)
+BTF_SET8_END(scx_kfunc_ids_any)
+
+static const struct btf_kfunc_id_set scx_kfunc_set_any = {
+	.owner			= THIS_MODULE,
+	.set			= &scx_kfunc_ids_any,
+};
+
+__diag_pop();
+
+/*
+ * This can't be done from init_sched_ext_class() as register_btf_kfunc_id_set()
+ * needs most of the system to be up.
+ */
+static int __init register_ext_kfuncs(void)
+{
+	int ret;
+
+	/*
+	 * Some kfuncs are context-sensitive and can only be called from
+	 * specific SCX ops. They are grouped into BTF sets accordingly.
+	 * Unfortunately, BPF currently doesn't have a way of enforcing such
+	 * restrictions. Eventually, the verifier should be able to enforce
+	 * them. For now, register them the same and make each kfunc explicitly
+	 * check using scx_kf_allowed().
+	 */
+	if ((ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					     &scx_kfunc_set_init)) ||
+	    (ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					     &scx_kfunc_set_sleepable)) ||
+	    (ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					     &scx_kfunc_set_enqueue_dispatch)) ||
+	    (ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					     &scx_kfunc_set_dispatch)) ||
+	    (ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					     &scx_kfunc_set_cpu_release)) ||
+	    (ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					     &scx_kfunc_set_any))) {
+		pr_err("sched_ext: failed to register kfunc sets (%d)\n", ret);
+		return ret;
+	}
+
+	return 0;
+}
+__initcall(register_ext_kfuncs);

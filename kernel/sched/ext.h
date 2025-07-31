@@ -7,8 +7,6 @@
  * Copyright (c) 2022 David Vernet <dvernet@meta.com>
  */
 
-#ifndef _EXT_H_
-#define _EXT_H_
 
 /*
  * Tag marking a kernel function as a kfunc. This is meant to minimize the
@@ -16,73 +14,7 @@
  * as to avoid issues such as the compiler inlining or eliding either a static
  * kfunc, or a global kfunc in an LTO build.
  */
-
-#define DEBUG_INTERNAL		(1 << 0)
-#define	DEBUG_INFO_TRACE	(1 << 1)
-#define DEBUG_INFO_SYSTRACE	(1 << 2)
-
-extern struct md_info_t *md_info;
-
-#define debug_enabled()	\
-	(unlikely(hmbirdcore_debug))
-
-#define scx_debug(fmt, ...) \
-	pr_info("<hmbird_sched>:"fmt, ##__VA_ARGS__);
-
-#define scx_err(id, fmt, ...) \
-do {							\
-	pr_err("<hmbird_sched>"fmt, ##__VA_ARGS__);	\
-	exceps_update(md_info, id, jiffies);	\
-} while (0)
-
-#define scx_deferred_err(id, fmt, ...) \
-do {					\
-	printk_deferred(KERN_ERR "<hmbird_sched>"fmt, ##__VA_ARGS__);	\
-	exceps_update(md_info, id, jiffies);	\
-} while (0)
-
-#define scx_cond_deferred_err(id, cond, fmt, ...) \
-do {							\
-	if (unlikely(cond)) {				\
-		scx_deferred_err(id, #cond","fmt, ##__VA_ARGS__);	\
-		exceps_update(md_info, id, jiffies);	\
-	}							\
-} while (0)
-
-#define scx_info_trace(fmt, ...)			\
-do {						\
-	if (unlikely(hmbirdcore_debug & DEBUG_INFO_TRACE))		\
-		trace_printk("<hmbird_sched>:"fmt, ##__VA_ARGS__); \
-} while (0)
-
-#define scx_output_systrace(fmt, ...)	\
-do {					\
-	char buf[256];		\
-	snprintf(buf, sizeof(buf), fmt, ##__VA_ARGS__);	\
-	tracing_mark_write(buf);			\
-} while (0)
-
-#define scx_info_systrace(fmt, ...)	\
-do {					\
-	if (unlikely(hmbirdcore_debug & DEBUG_INFO_SYSTRACE)) {	\
-		char buf[256];		\
-		snprintf(buf, sizeof(buf), fmt, ##__VA_ARGS__);	\
-		tracing_mark_write(buf);			\
-	}				\
-} while (0)
-
-
-#define scx_internal_trace(fmt, ...)			\
-do {						\
-	if (unlikely(hmbirdcore_debug & DEBUG_INTERNAL))		\
-		trace_printk("<hmbird_sched>:"fmt, ##__VA_ARGS__); \
-} while (0)
-
-#define scx_internal_systrace(fmt, ...)				\
-do {								\
-	if (unlikely(hmbirdcore_debug & DEBUG_INTERNAL))	\
-		scx_output_systrace(fmt, ##__VA_ARGS__);	\
-} while (0)
+#define __bpf_kfunc __used noinline
 
 enum scx_wake_flags {
 	/* expose select WF_* flags as enums */
@@ -159,10 +91,17 @@ enum scx_deq_flags {
 	SCX_DEQ_CORE_SCHED_EXEC	= 1LLU << 32,
 };
 
+enum scx_tg_flags {
+	SCX_TG_ONLINE		= 1U << 0,
+	SCX_TG_INITED		= 1U << 1,
+};
+
 enum scx_kick_flags {
 	SCX_KICK_PREEMPT	= 1LLU << 0,	/* force scheduling on the CPU */
 	SCX_KICK_WAIT		= 1LLU << 1,	/* wait for the CPU to be rescheduled */
 };
+
+#ifdef CONFIG_SCHED_CLASS_EXT
 
 extern const struct sched_class ext_sched_class;
 extern const struct bpf_verifier_ops bpf_sched_ext_verifier_ops;
@@ -170,10 +109,15 @@ extern const struct file_operations sched_ext_fops;
 extern unsigned long scx_watchdog_timeout;
 extern unsigned long scx_watchdog_timestamp;
 
+DECLARE_STATIC_KEY_FALSE(__scx_ops_enabled);
+DECLARE_STATIC_KEY_FALSE(__scx_switched_all);
+#define scx_enabled()		static_branch_unlikely(&__scx_ops_enabled)
+#define scx_switched_all()	static_branch_unlikely(&__scx_switched_all)
+
 DECLARE_STATIC_KEY_FALSE(scx_ops_cpu_preempt);
 
 bool task_on_scx(struct task_struct *p);
-int scx_pre_fork(struct task_struct *p);
+void scx_pre_fork(struct task_struct *p);
 int scx_fork(struct task_struct *p);
 void scx_post_fork(struct task_struct *p);
 void scx_cancel_fork(struct task_struct *p);
@@ -181,12 +125,10 @@ int scx_check_setscheduler(struct task_struct *p, int policy);
 bool scx_can_stop_tick(struct rq *rq);
 void init_sched_ext_class(void);
 
-void scx_ops_exit(void);
-#define scx_ops_error(fmt, ...)						\
-do {										\
-	scx_deferred_err(SCX_OPS_ERR, fmt, ##__VA_ARGS__);                      \
-	scx_ops_exit();				\
-} while (0)
+__printf(2, 3) void scx_ops_error_type(enum scx_exit_type type,
+				       const char *fmt, ...);
+#define scx_ops_error(fmt, args...)						\
+	scx_ops_error_type(SCX_EXIT_ERROR, fmt, ##args)
 
 void __scx_notify_pick_next_task(struct rq *rq,
 				 struct task_struct *p,
@@ -211,14 +153,29 @@ static inline void scx_notify_pick_next_task(struct rq *rq,
 	__scx_notify_pick_next_task(rq, p, active);
 }
 
-extern void scx_scheduler_tick(void);
-void scan_timeout(struct rq *rq);
-void scx_notify_sched_tick(void);
+//extern void scx_scheduler_tick(void);
+static inline void scx_notify_sched_tick(void)
+{
+	unsigned long last_check;
+
+	if (!scx_enabled())
+		return;
+	//scx_scheduler_tick();
+
+	last_check = scx_watchdog_timestamp;
+	if (unlikely(time_after(jiffies, last_check + scx_watchdog_timeout))) {
+		u32 dur_ms = jiffies_to_msecs(jiffies - last_check);
+
+		scx_ops_error_type(SCX_EXIT_ERROR_STALL,
+				   "watchdog failed to check in for %u.%03us",
+				   dur_ms / 1000, dur_ms % 1000);
+	}
+}
 
 static inline const struct sched_class *next_active_class(const struct sched_class *class)
 {
 	class++;
-	if (scx_enabled() && class == &fair_sched_class)
+	if (scx_switched_all() && class == &fair_sched_class)
 		class++;
 	if (!scx_enabled() && class == &ext_sched_class)
 		class++;
@@ -239,11 +196,35 @@ static inline const struct sched_class *next_active_class(const struct sched_cla
 	for_active_class_range(class, (prev_class) > &ext_sched_class ?		\
 			       &ext_sched_class : (prev_class), (end_class))
 
-#define MIN_CGROUP_DL_IDX (5)      /* 8ms */
-#define DEFAULT_CGROUP_DL_IDX (8)  /* 64ms */
-extern u32 SCX_BPF_DSQS_DEADLINE[MAX_GLOBAL_DSQS];
+#ifdef CONFIG_SCHED_CORE
+bool scx_prio_less(const struct task_struct *a, const struct task_struct *b,
+		   bool in_fi);
+#endif
 
+#else	/* CONFIG_SCHED_CLASS_EXT */
 
+#define scx_enabled()		false
+#define scx_switched_all()	false
+
+static inline void scx_pre_fork(struct task_struct *p) {}
+static inline int scx_fork(struct task_struct *p) { return 0; }
+static inline void scx_post_fork(struct task_struct *p) {}
+static inline void scx_cancel_fork(struct task_struct *p) {}
+static inline int scx_check_setscheduler(struct task_struct *p,
+					 int policy) { return 0; }
+static inline bool scx_can_stop_tick(struct rq *rq) { return true; }
+static inline void init_sched_ext_class(void) {}
+static inline void scx_notify_pick_next_task(struct rq *rq,
+					     const struct task_struct *p,
+					     const struct sched_class *active) {}
+static inline void scx_notify_sched_tick(void) {}
+
+#define for_each_active_class		for_each_class
+#define for_balance_class_range		for_class_range
+
+#endif	/* CONFIG_SCHED_CLASS_EXT */
+
+#if defined(CONFIG_SCHED_CLASS_EXT) && defined(CONFIG_SMP)
 void __scx_update_idle(struct rq *rq, bool idle);
 
 static inline void scx_update_idle(struct rq *rq, bool idle)
@@ -251,17 +232,26 @@ static inline void scx_update_idle(struct rq *rq, bool idle)
 	if (scx_enabled())
 		__scx_update_idle(rq, idle);
 }
+#else
+static inline void scx_update_idle(struct rq *rq, bool idle) {}
+#endif
 
-int ext_ctrl(bool enable);
-
+#ifdef CONFIG_CGROUP_SCHED
+#ifdef CONFIG_EXT_GROUP_SCHED
 int scx_tg_online(struct task_group *tg);
-
-
-static inline u16 scx_task_util(struct task_struct *p)
-{
-	return (p->sched_class == &ext_sched_class) ? p->scx->sts.demand_scaled : 0;
-}
-u16 scx_cpu_util(int cpu);
-void set_cpu_cluster(unsigned long cpu_cluster);
-
-#endif /*_EXT_H_*/
+void scx_tg_offline(struct task_group *tg);
+int scx_cgroup_can_attach(struct cgroup_taskset *tset);
+void scx_move_task(struct task_struct *p);
+void scx_cgroup_finish_attach(void);
+void scx_cgroup_cancel_attach(struct cgroup_taskset *tset);
+void scx_group_set_weight(struct task_group *tg, unsigned long cgrp_weight);
+#else	/* CONFIG_EXT_GROUP_SCHED */
+static inline int scx_tg_online(struct task_group *tg) { return 0; }
+static inline void scx_tg_offline(struct task_group *tg) {}
+static inline int scx_cgroup_can_attach(struct cgroup_taskset *tset) { return 0; }
+static inline void scx_move_task(struct task_struct *p) {}
+static inline void scx_cgroup_finish_attach(void) {}
+static inline void scx_cgroup_cancel_attach(struct cgroup_taskset *tset) {}
+static inline void scx_group_set_weight(struct task_group *tg, unsigned long cgrp_weight) {}
+#endif	/* CONFIG_EXT_GROUP_SCHED */
+#endif	/* CONFIG_CGROUP_SCHED */

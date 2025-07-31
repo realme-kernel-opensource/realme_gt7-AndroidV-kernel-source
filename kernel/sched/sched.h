@@ -186,22 +186,18 @@ static inline int idle_policy(int policy)
 	return policy == SCHED_IDLE;
 }
 
-#ifdef CONFIG_HMBIRD_SCHED
 static inline int normal_policy(int policy)
 {
+#ifdef CONFIG_SCHED_CLASS_EXT
 	if (policy == SCHED_EXT)
 		return true;
+#endif
 	return policy == SCHED_NORMAL;
 }
-#endif
 
 static inline int fair_policy(int policy)
 {
-#ifdef CONFIG_HMBIRD_SCHED
 	return normal_policy(policy) || policy == SCHED_BATCH;
-#else
-	return policy == SCHED_NORMAL || policy == SCHED_BATCH;
-#endif
 }
 
 static inline int rt_policy(int policy)
@@ -249,7 +245,6 @@ static inline void update_avg(u64 *avg, u64 sample)
 #define shr_bound(val, shift)							\
 	(val >> min_t(typeof(shift), shift, BITS_PER_TYPE(typeof(val)) - 1))
 
-#ifdef CONFIG_HMBIRD_SCHED
 /*
  * cgroup weight knobs should use the common MIN, DFL and MAX values which are
  * 1, 100 and 10000 respectively. While it loses a bit of range on both ends, it
@@ -267,7 +262,6 @@ static inline unsigned long sched_weight_to_cgroup(unsigned long weight)
 		       DIV_ROUND_CLOSEST_ULL(weight * CGROUP_WEIGHT_DFL, 1024),
 		       CGROUP_WEIGHT_MIN, CGROUP_WEIGHT_MAX);
 }
-#endif
 
 /*
  * !! For sched_setattr_nocheck() (kernel) only !!
@@ -460,11 +454,7 @@ struct task_group {
 #endif
 
 	ANDROID_KABI_RESERVE(1);
-#if defined(CONFIG_HMBIRD_SCHED) || defined(CONFIG_HMBIRD_SCHED_GKI)
-	ANDROID_KABI_USE(2, int scx_deadline_idx);
-#else
 	ANDROID_KABI_RESERVE(2);
-#endif
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 };
@@ -545,12 +535,10 @@ static inline void set_task_rq_fair(struct sched_entity *se,
 			     struct cfs_rq *prev, struct cfs_rq *next) { }
 #endif /* CONFIG_SMP */
 #else /* CONFIG_FAIR_GROUP_SCHED */
-#ifdef CONFIG_HMBIRD_SCHED
 static inline int sched_group_set_shares(struct task_group *tg, unsigned long shares)
 {
 	return 0;
 }
-#endif
 #endif /* CONFIG_FAIR_GROUP_SCHED */
 
 #else /* CONFIG_CGROUP_SCHED */
@@ -705,7 +693,7 @@ struct cfs_rq {
 #endif /* CONFIG_FAIR_GROUP_SCHED */
 };
 
-#ifdef CONFIG_HMBIRD_SCHED
+#ifdef CONFIG_SCHED_CLASS_EXT
 /* scx_rq->flags, protected by the rq lock */
 enum scx_rq_flags {
 	SCX_RQ_CAN_STOP_TICK	= 1 << 0,
@@ -726,7 +714,7 @@ struct scx_rq {
 	struct irq_work		kick_cpus_irq_work;
 	struct rq               *rq;
 };
-#endif /* CONFIG_HMBIRD_SCHED */
+#endif /* CONFIG_SCHED_CLASS_EXT */
 
 static inline int rt_bandwidth_enabled(void)
 {
@@ -1251,8 +1239,8 @@ struct rq {
 	ANDROID_VENDOR_DATA_ARRAY(1, 1);
 	ANDROID_OEM_DATA_ARRAY(1, 16);
 
-#ifdef CONFIG_HMBIRD_SCHED
-	ANDROID_KABI_USE(1, struct scx_rq	*scx);
+#ifdef CONFIG_SLIM_SCHED
+	ANDROID_KABI_USE(1, struct scx_rq *scx);
 #else
 	ANDROID_KABI_RESERVE(1);
 #endif
@@ -2265,6 +2253,11 @@ extern const u32		sched_prio_to_wmult[40];
 
 #define RETRY_TASK		((void *)-1UL)
 
+enum rq_onoff_reason {
+	RQ_ONOFF_HOTPLUG,               /* CPU is going on/offline */
+	RQ_ONOFF_TOPOLOGY,              /* sched domain topology update */
+};
+
 struct sched_class {
 
 #ifdef CONFIG_UCLAMP_TASK
@@ -2468,6 +2461,7 @@ extern void init_sched_rt_class(void);
 extern void init_sched_fair_class(void);
 
 extern void reweight_task(struct task_struct *p, int prio);
+extern void __setscheduler_prio(struct task_struct *p, int prio);
 
 extern void resched_curr(struct rq *rq);
 extern void resched_cpu(int cpu);
@@ -2549,7 +2543,6 @@ static inline void sub_nr_running(struct rq *rq, unsigned count)
 extern void activate_task(struct rq *rq, struct task_struct *p, int flags);
 extern void deactivate_task(struct rq *rq, struct task_struct *p, int flags);
 
-#ifdef CONFIG_HMBIRD_SCHED
 struct sched_change_guard {
 	struct task_struct	*p;
 	struct rq		*rq;
@@ -2593,7 +2586,10 @@ extern void sched_change_guard_fini(struct sched_change_guard *cg, int flags);
 
 extern void check_class_changing(struct rq *rq, struct task_struct *p,
 				 const struct sched_class *prev_class);
-#endif
+extern void check_class_changed(struct rq *rq, struct task_struct *p,
+				const struct sched_class *prev_class,
+				int oldprio);
+
 extern void check_preempt_curr(struct rq *rq, struct task_struct *p, int flags);
 
 #ifdef CONFIG_PREEMPT_RT
@@ -3401,9 +3397,6 @@ extern bool cpu_busy_with_softirqs(int cpu);
 extern void (*mtk_irq_log_store)(const char *, int);
 extern void mtk_register_irq_log_store(void (*fn)(const char*, int));
 #endif
-
-#ifdef CONFIG_HMBIRD_SCHED
 #include "ext.h"
-#endif
 
 #endif /* _KERNEL_SCHED_SCHED_H */
